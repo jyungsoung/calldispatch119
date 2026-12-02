@@ -11,7 +11,6 @@ import android.net.Uri;
 import android.provider.CallLog;
 import android.provider.Settings;
 import android.provider.Telephony;
-import android.telephony.SmsMessage;
 
 import androidx.core.content.ContextCompat;
 
@@ -53,41 +52,60 @@ import java.util.Set;
                 Manifest.permission.READ_SMS,
                 Manifest.permission.RECEIVE_SMS
             }
+        ),
+        @Permission(
+            alias = "notifications",
+            strings = { Manifest.permission.POST_NOTIFICATIONS }
         )
     }
 )
 public class CallSmsBridgePlugin extends Plugin {
 
-    private BroadcastReceiver smsReceiver;
     private BroadcastReceiver notifMessageReceiver;
     private static volatile String pendingSharedText = null;
+    private static volatile JSObject pendingNotificationSms = null;
 
     private static class CollectedMessage {
         String id;
         String phoneNumber;
         String body;
         long timestamp;
-        String source; // "sms" | "mms" | "rcs_db" | "rcs_notif" | "kakao_notif"
+        String source; // "sms" | "mms" | "rcs_db" | "rcs_notif"
     }
 
     public static void setPendingSharedText(String text) {
         pendingSharedText = text;
     }
 
+    public static void setPendingNotificationSms(
+        String id,
+        String sender,
+        String body,
+        long timestamp,
+        String source
+    ) {
+        JSObject obj = new JSObject();
+        obj.put("id", id != null ? id : "notif_" + timestamp);
+        obj.put("phoneNumber", sender != null ? sender : "");
+        obj.put("body", body != null ? body : "");
+        obj.put("timestamp", timestamp);
+        obj.put("source", source != null ? source : "rcs_notif");
+        pendingNotificationSms = obj;
+    }
+
     @Override
     public void load() {
         super.load();
-        registerSmsReceiver();
         registerNotifMessageReceiver();
     }
 
     @Override
     protected void handleOnNewIntent(Intent intent) {
         super.handleOnNewIntent(intent);
-        handleIncomingShareIntent(intent);
+        handleIncomingIntent(intent);
     }
 
-    private void handleIncomingShareIntent(Intent intent) {
+    private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
         if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
             String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
@@ -97,7 +115,48 @@ public class CallSmsBridgePlugin extends Plugin {
                 payload.put("text", pendingSharedText);
                 notifyListeners("sharedTextReceived", payload, true);
             }
+            return;
         }
+
+        String notifBody = intent.getStringExtra(AddressNotificationHelper.EXTRA_BODY);
+        if (notifBody != null && !notifBody.trim().isEmpty()) {
+            String id = intent.getStringExtra(AddressNotificationHelper.EXTRA_SMS_ID);
+            String sender = intent.getStringExtra(AddressNotificationHelper.EXTRA_SENDER);
+            long ts = intent.getLongExtra(AddressNotificationHelper.EXTRA_TIMESTAMP, System.currentTimeMillis());
+            String source = intent.getStringExtra(AddressNotificationHelper.EXTRA_SOURCE);
+            setPendingNotificationSms(id, sender, notifBody.trim(), ts, source);
+            JSObject enriched = enrichNotificationPayload(pendingNotificationSms);
+            pendingNotificationSms = null;
+            notifyListeners("notificationSmsTapped", enriched, true);
+        }
+    }
+
+    private JSObject enrichNotificationPayload(JSObject raw) {
+        JSObject out = new JSObject();
+        String id = raw.getString("id", "notif_" + System.currentTimeMillis());
+        String phoneOrSender = raw.getString("phoneNumber", "").trim();
+        String body = raw.getString("body", "");
+        long ts = raw.optLong("timestamp", System.currentTimeMillis());
+        String source = raw.getString("source", "rcs_notif");
+
+        String resolvedPhone = phoneOrSender;
+        String senderName = "";
+        if (!phoneOrSender.isEmpty() && phoneOrSender.replaceAll("\\D", "").length() < 7) {
+            senderName = phoneOrSender;
+            Map<String, String> nameMap = buildContactNameToPhoneMap();
+            String mapped = nameMap.get(phoneOrSender);
+            if (mapped != null && !mapped.isEmpty()) {
+                resolvedPhone = mapped;
+            }
+        }
+
+        out.put("id", id);
+        out.put("phoneNumber", resolvedPhone);
+        out.put("senderName", senderName);
+        out.put("body", body);
+        out.put("timestamp", ts);
+        out.put("source", source);
+        return out;
     }
 
     @PluginMethod
@@ -108,55 +167,57 @@ public class CallSmsBridgePlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void consumePendingNotificationSms(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (pendingNotificationSms != null) {
+            ret.put("sms", enrichNotificationPayload(pendingNotificationSms));
+            pendingNotificationSms = null;
+        } else {
+            ret.put("sms", null);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getAddressAlertSettings(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("enabled", AddressNotificationHelper.isAlertEnabled(getContext()));
+        ret.put("postPermissionGranted", AddressNotificationHelper.hasPostNotificationPermission(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setAddressAlertEnabled(PluginCall call) {
+        boolean enabled = call.getBoolean("enabled", true);
+        AddressNotificationHelper.setAlertEnabled(getContext(), enabled);
+        JSObject ret = new JSObject();
+        ret.put("enabled", enabled);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void sendTestAddressNotification(PluginCall call) {
+        if (!AddressNotificationHelper.hasPostNotificationPermission(getContext())) {
+            call.reject("POST_NOTIFICATIONS permission not granted");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        AddressNotificationHelper.showAddressNotification(
+            getContext(),
+            "test_notif_" + now,
+            "테스트 고객 (010-1234-5678)",
+            "송파구 신천동 1차 장미아파트 8동 908호\n싱크대 하수구 역류 점검 요청",
+            now,
+            "sms"
+        );
+        call.resolve();
+    }
+
     @Override
     protected void handleOnDestroy() {
         unregisterReceivers();
         super.handleOnDestroy();
-    }
-
-    private void registerSmsReceiver() {
-        if (smsReceiver != null) return;
-        smsReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                if (!Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) {
-                    return;
-                }
-                SmsMessage[] messages = Telephony.Sms.Intents.getMessagesFromIntent(intent);
-                if (messages == null || messages.length == 0) return;
-
-                String sender = "";
-                StringBuilder bodyBuilder = new StringBuilder();
-                long timestamp = System.currentTimeMillis();
-                for (SmsMessage msg : messages) {
-                    if (msg == null) continue;
-                    if (sender.isEmpty() && msg.getDisplayOriginatingAddress() != null) {
-                        sender = msg.getDisplayOriginatingAddress();
-                    }
-                    if (msg.getDisplayMessageBody() != null) {
-                        bodyBuilder.append(msg.getDisplayMessageBody());
-                    }
-                    if (msg.getTimestampMillis() > 0) {
-                        timestamp = msg.getTimestampMillis();
-                    }
-                }
-                JSObject payload = new JSObject();
-                payload.put("id", "live_sms_" + timestamp);
-                payload.put("phoneNumber", sender);
-                payload.put("body", bodyBuilder.toString());
-                payload.put("timestamp", timestamp);
-                payload.put("source", "sms");
-                notifyListeners("smsReceived", payload);
-            }
-        };
-
-        IntentFilter filter = new IntentFilter(Telephony.Sms.Intents.SMS_RECEIVED_ACTION);
-        ContextCompat.registerReceiver(
-            getContext(),
-            smsReceiver,
-            filter,
-            ContextCompat.RECEIVER_EXPORTED
-        );
     }
 
     private void registerNotifMessageReceiver() {
@@ -167,13 +228,13 @@ public class CallSmsBridgePlugin extends Plugin {
                 if (!MessageNotificationListener.ACTION_CAPTURED_MESSAGE.equals(intent.getAction())) {
                     return;
                 }
-                JSObject payload = new JSObject();
-                payload.put("id", intent.getStringExtra("id"));
-                payload.put("phoneNumber", intent.getStringExtra("phoneNumber"));
-                payload.put("body", intent.getStringExtra("body"));
-                payload.put("timestamp", intent.getLongExtra("timestamp", System.currentTimeMillis()));
-                payload.put("source", intent.getStringExtra("source"));
-                notifyListeners("smsReceived", payload);
+                JSObject raw = new JSObject();
+                raw.put("id", intent.getStringExtra("id"));
+                raw.put("phoneNumber", intent.getStringExtra("phoneNumber"));
+                raw.put("body", intent.getStringExtra("body"));
+                raw.put("timestamp", intent.getLongExtra("timestamp", System.currentTimeMillis()));
+                raw.put("source", intent.getStringExtra("source"));
+                notifyListeners("smsReceived", enrichNotificationPayload(raw));
             }
         };
 
@@ -187,13 +248,6 @@ public class CallSmsBridgePlugin extends Plugin {
     }
 
     private void unregisterReceivers() {
-        if (smsReceiver != null) {
-            try {
-                getContext().unregisterReceiver(smsReceiver);
-            } catch (IllegalArgumentException ignored) {
-            }
-            smsReceiver = null;
-        }
         if (notifMessageReceiver != null) {
             try {
                 getContext().unregisterReceiver(notifMessageReceiver);

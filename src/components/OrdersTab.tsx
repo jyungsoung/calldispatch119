@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  CalendarClock,
   CheckCircle2,
   Clock,
-  Copy,
+  FileCheck2,
   KeyRound,
   MapPin,
   MessageCircle,
@@ -20,18 +21,28 @@ import {
   OrderRecord,
   OrderStatus,
   PAYMENT_METHOD_LABELS,
+  RECEIPT_TYPE_LABELS,
   Technician,
 } from '../types/domain';
-import { formatKRW, getMyNetRevenue, getReceivableAmount, summarizeOrders, toDateKey } from '../utils/finance';
-import { buildKakaoDispatchMessage, formatShortDateTime } from '../utils/kakaoFormatter';
 import {
-  copyTextToClipboard,
+  formatKRW,
+  getMyNetRevenue,
+  getReceivableAmount,
+  summarizeOrders,
+  toDateKey,
+} from '../utils/finance';
+import {
+  buildKakaoDispatchMessage,
+  formatScheduleLabel,
+  formatShortDateTime,
+} from '../utils/kakaoFormatter';
+import {
   dialCustomerPhone,
   openMapForAddress,
   shareOrderToKakaoTalk,
 } from '../services/androidBridge';
 
-type FilterMode = 'all' | 'active' | 'direct' | 'kakao' | 'unpaid';
+type StageTab = 'pending' | 'active' | 'completed' | 'cancelled';
 
 interface Props {
   orders: OrderRecord[];
@@ -44,9 +55,9 @@ interface Props {
 }
 
 const STATUS_STYLE: Record<OrderStatus, string> = {
-  received: 'bg-slate-100 text-slate-700',
-  dispatched: 'bg-amber-100 text-amber-800',
-  in_progress: 'bg-blue-100 text-blue-700',
+  pending_decision: 'bg-violet-100 text-violet-800',
+  scheduled: 'bg-blue-100 text-blue-700',
+  in_progress: 'bg-indigo-100 text-indigo-800',
   completed: 'bg-emerald-100 text-emerald-700',
   cancelled: 'bg-rose-100 text-rose-700 line-through',
 };
@@ -60,8 +71,10 @@ export const OrdersTab: React.FC<Props> = ({
   onQuickUpdateOrder,
   onNotify,
 }) => {
+  const [stageTab, setStageTab] = useState<StageTab>('pending');
+  const [onlyUnpaid, setOnlyUnpaid] = useState(false);
+  const [onlyUnissuedReceipt, setOnlyUnissuedReceipt] = useState(false);
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<FilterMode>('all');
 
   const techMap = useMemo(() => new Map(technicians.map((t) => [t.id, t])), [technicians]);
 
@@ -72,37 +85,83 @@ export const OrdersTab: React.FC<Props> = ({
   );
   const allSummary = useMemo(() => summarizeOrders(orders), [orders]);
 
+  const counts = useMemo(() => {
+    let pending = 0;
+    let active = 0;
+    let completed = 0;
+    let cancelled = 0;
+    for (const o of orders) {
+      if (o.status === 'cancelled') cancelled++;
+      else if (o.status === 'completed') completed++;
+      else if (o.status === 'pending_decision' || o.dispatchType === 'undecided') pending++;
+      else active++;
+    }
+    return { pending, active, completed, cancelled };
+  }, [orders]);
+
   const filteredOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return [...orders]
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .filter((o) => {
-        if (filter === 'active') {
-          if (o.status === 'completed' || o.status === 'cancelled') return false;
-        } else if (filter === 'direct') {
-          if (o.dispatchType !== 'direct') return false;
-        } else if (filter === 'kakao') {
-          if (o.dispatchType !== 'kakao') return false;
-        } else if (filter === 'unpaid') {
-          if (getReceivableAmount(o) <= 0) return false;
-        }
+    const list = orders.filter((o) => {
+      if (stageTab === 'pending') {
+        if (o.status === 'completed' || o.status === 'cancelled') return false;
+        if (o.status !== 'pending_decision' && o.dispatchType !== 'undecided') return false;
+      } else if (stageTab === 'active') {
+        if (o.status !== 'scheduled' && o.status !== 'in_progress') return false;
+        if (o.dispatchType === 'undecided') return false;
+      } else if (stageTab === 'completed') {
+        if (o.status !== 'completed') return false;
+      } else if (stageTab === 'cancelled') {
+        if (o.status !== 'cancelled') return false;
+      }
 
-        if (!q) return true;
-        const techName =
-          (o.technicianId ? techMap.get(o.technicianId)?.name : undefined) ||
-          o.technicianNameSnapshot ||
-          '';
-        return (
-          o.customerPhone.toLowerCase().includes(q) ||
-          o.normalizedPhone.includes(q.replace(/\D/g, '') || '__nomatch__') ||
-          o.address.toLowerCase().includes(q) ||
-          o.symptom.toLowerCase().includes(q) ||
-          o.customerName.toLowerCase().includes(q) ||
-          o.memo.toLowerCase().includes(q) ||
-          techName.toLowerCase().includes(q)
-        );
+      if (onlyUnpaid && getReceivableAmount(o) <= 0) return false;
+      if (onlyUnissuedReceipt && (o.receiptType === 'none' || o.receiptIssued)) return false;
+
+      if (!q) return true;
+      const techName =
+        (o.technicianId ? techMap.get(o.technicianId)?.name : undefined) ||
+        o.technicianNameSnapshot ||
+        '';
+      return (
+        o.customerPhone.toLowerCase().includes(q) ||
+        o.normalizedPhone.includes(q.replace(/\D/g, '') || '__nomatch__') ||
+        o.address.toLowerCase().includes(q) ||
+        o.symptom.toLowerCase().includes(q) ||
+        o.customerName.toLowerCase().includes(q) ||
+        o.memo.toLowerCase().includes(q) ||
+        techName.toLowerCase().includes(q)
+      );
+    });
+
+    // Sort active scheduled orders chronologically by scheduledAt (earliest upcoming first)
+    if (stageTab === 'active') {
+      return list.sort((a, b) => {
+        const sa = a.scheduledAt ?? a.createdAt;
+        const sb = b.scheduledAt ?? b.createdAt;
+        return sa - sb;
       });
-  }, [orders, filter, search, techMap]);
+    }
+    return list.sort((a, b) => b.createdAt - a.createdAt);
+  }, [orders, stageTab, onlyUnpaid, onlyUnissuedReceipt, search, techMap]);
+
+  const handleConfirmDirect = (order: OrderRecord) => {
+    onQuickUpdateOrder({
+      ...order,
+      dispatchType: 'direct',
+      status: 'scheduled',
+      updatedAt: Date.now(),
+    });
+    onNotify('직접 출동으로 확정했습니다.');
+  };
+
+  const handleMarkCompleted = (order: OrderRecord) => {
+    onQuickUpdateOrder({
+      ...order,
+      status: 'completed',
+      updatedAt: Date.now(),
+    });
+    onNotify('작업 완료 처리했습니다.');
+  };
 
   const handleToggleSettlement = (order: OrderRecord) => {
     const nextPaid = order.settlementStatus !== 'paid';
@@ -115,19 +174,14 @@ export const OrdersTab: React.FC<Props> = ({
     onNotify(nextPaid ? '정산 완료 처리했습니다.' : '미정산 상태로 변경했습니다.');
   };
 
-  const handleCycleStatus = (order: OrderRecord) => {
-    const flow: OrderStatus[] =
-      order.dispatchType === 'kakao'
-        ? ['received', 'dispatched', 'in_progress', 'completed']
-        : ['received', 'in_progress', 'completed'];
-    const idx = flow.indexOf(order.status);
-    const next = idx === -1 ? 'received' : flow[(idx + 1) % flow.length];
+  const handleToggleReceiptIssued = (order: OrderRecord) => {
+    const next = !order.receiptIssued;
     onQuickUpdateOrder({
       ...order,
-      status: next,
+      receiptIssued: next,
       updatedAt: Date.now(),
     });
-    onNotify(`상태를 '${ORDER_STATUS_LABELS[next]}'(으)로 변경했습니다.`);
+    onNotify(next ? '증빙 발행 완료로 체크했습니다.' : '증빙 미발행 상태로 변경했습니다.');
   };
 
   const handleQuickKakaoShare = async (order: OrderRecord) => {
@@ -140,7 +194,7 @@ export const OrdersTab: React.FC<Props> = ({
       ...order,
       dispatchType: 'kakao',
       dispatchedAt: Date.now(),
-      status: order.status === 'received' ? 'dispatched' : order.status,
+      status: order.status === 'pending_decision' ? 'scheduled' : order.status,
       updatedAt: Date.now(),
     });
     onNotify(
@@ -152,7 +206,7 @@ export const OrdersTab: React.FC<Props> = ({
 
   return (
     <div className="space-y-4 pb-24">
-      {/* Top KPI Summary Strip */}
+      {/* Top KPI Summary Strip: Customer Unpaid vs Technician Unpaid clearly separated! */}
       <div className="rounded-3xl bg-slate-900 p-4 text-white shadow-lg">
         <div className="flex items-center justify-between">
           <div>
@@ -167,92 +221,120 @@ export const OrdersTab: React.FC<Props> = ({
             className="flex items-center gap-1.5 rounded-2xl bg-blue-500 px-3.5 py-2.5 text-xs font-bold text-white shadow-md shadow-blue-500/30 active:scale-95 transition"
           >
             <Plus className="h-4 w-4" />
-            신규 접수
+            직접 등록
           </button>
         </div>
 
         <div className="mt-3.5 grid grid-cols-3 gap-2 border-t border-slate-800 pt-3">
           <div>
-            <p className="text-[11px] text-slate-400">오늘 접수</p>
-            <p className="text-sm font-bold">
-              {todaySummary.activeOrders}건{' '}
-              <span className="text-[11px] font-normal text-slate-400">
-                (직{todaySummary.directCount}/카{todaySummary.kakaoCount})
-              </span>
-            </p>
-          </div>
-          <div>
-            <p className="text-[11px] text-slate-400">전체 미정산</p>
+            <p className="text-[10px] text-slate-400">결정 대기</p>
             <button
               type="button"
-              onClick={() => setFilter((f) => (f === 'unpaid' ? 'all' : 'unpaid'))}
-              className="text-left text-sm font-bold text-rose-400 underline decoration-rose-400/40 underline-offset-2"
+              onClick={() => setStageTab('pending')}
+              className="text-left text-sm font-bold text-violet-300"
             >
-              {formatKRW(allSummary.unpaidAmount)}
+              {counts.pending}건
             </button>
           </div>
           <div>
-            <p className="text-[11px] text-slate-400">미정산 건수</p>
-            <p className="text-sm font-bold text-amber-300">{allSummary.unpaidCount}건</p>
+            <p className="text-[10px] text-slate-400">고객 미수금 (직접)</p>
+            <button
+              type="button"
+              onClick={() => {
+                setStageTab('completed');
+                setOnlyUnpaid(true);
+              }}
+              className="text-left text-sm font-bold text-rose-400"
+            >
+              {formatKRW(allSummary.customerUnpaidAmount)}
+            </button>
+          </div>
+          <div>
+            <p className="text-[10px] text-slate-400">기사 미정산 수수료</p>
+            <p className="text-sm font-bold text-amber-300">
+              {formatKRW(allSummary.techUnpaidAmount)}
+            </p>
           </div>
         </div>
       </div>
 
-      {/* Search & Filter */}
-      <div className="space-y-2.5">
+      {/* Stage Pipeline Tabs */}
+      <div className="grid grid-cols-4 gap-1 rounded-2xl bg-slate-200/70 p-1">
+        {(
+          [
+            ['pending', `결정대기 ${counts.pending}`],
+            ['active', `일정·진행 ${counts.active}`],
+            ['completed', `완료 ${counts.completed}`],
+            ['cancelled', `취소 ${counts.cancelled}`],
+          ] as [StageTab, string][]
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => {
+              setStageTab(key);
+              if (key !== 'completed') {
+                setOnlyUnpaid(false);
+                setOnlyUnissuedReceipt(false);
+              }
+            }}
+            className={`rounded-xl py-2 text-[11px] font-bold transition ${
+              stageTab === key ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {/* Search & Sub-filters */}
+      <div className="space-y-2">
         <div className="relative">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <input
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="주소, 전화번호, 증상, 기사님 검색..."
+            placeholder="주소, 전화번호, 거래처명, 증상, 기사님 검색..."
             className="w-full rounded-2xl border border-slate-200 bg-white py-2.5 pl-10 pr-4 text-sm shadow-xs focus:border-blue-500 focus:outline-none"
           />
         </div>
 
-        <div className="flex gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
-          {(
-            [
-              ['all', `전체 (${orders.length})`],
-              ['active', '진행중'],
-              ['direct', '직접 출동'],
-              ['kakao', '카톡 오더'],
-              ['unpaid', `미정산 (${allSummary.unpaidCount})`],
-            ] as [FilterMode, string][]
-          ).map(([key, label]) => (
+        {stageTab === 'completed' && (
+          <div className="flex gap-2">
             <button
-              key={key}
               type="button"
-              onClick={() => setFilter(key)}
-              className={`shrink-0 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
-                filter === key
-                  ? key === 'unpaid'
-                    ? 'bg-rose-600 text-white'
-                    : 'bg-slate-900 text-white'
-                  : 'bg-white text-slate-600 border border-slate-200'
+              onClick={() => setOnlyUnpaid((v) => !v)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                onlyUnpaid
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600'
               }`}
             >
-              {label}
+              미수금만 ({allSummary.unpaidCount})
             </button>
-          ))}
-        </div>
+            <button
+              type="button"
+              onClick={() => setOnlyUnissuedReceipt((v) => !v)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                onlyUnissuedReceipt
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600'
+              }`}
+            >
+              증빙 미발행 ({allSummary.unissuedReceiptCount})
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Order List */}
+      {/* Order Cards */}
       {filteredOrders.length === 0 ? (
         <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center">
-          <p className="text-sm font-bold text-slate-700">표시할 접수 기록이 없습니다</p>
+          <p className="text-sm font-bold text-slate-700">해당 단계의 오더가 없습니다</p>
           <p className="mt-1 text-xs text-slate-500">
-            &lsquo;통화·문자&rsquo; 탭에서 전화·문자 기록을 불러오거나 신규 접수를 등록해보세요.
+            &lsquo;문자 접수&rsquo; 탭에서 주소 문자를 눌러 오더를 등록해 보세요.
           </p>
-          <button
-            type="button"
-            onClick={onNewOrder}
-            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white"
-          >
-            <Plus className="h-4 w-4" /> 첫 접수 등록하기
-          </button>
         </div>
       ) : (
         <div className="space-y-3">
@@ -266,31 +348,35 @@ export const OrdersTab: React.FC<Props> = ({
             return (
               <article
                 key={order.id}
-                className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs transition active:border-slate-300"
+                className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs"
               >
                 {/* Top Badges */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => handleCycleStatus(order)}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${STATUS_STYLE[order.status]}`}
-                      title="눌러서 다음 상태로 변경"
+                    <span
+                      className={`rounded-lg px-2 py-1 text-[11px] font-bold ${STATUS_STYLE[order.status]}`}
                     >
                       {ORDER_STATUS_LABELS[order.status]}
-                    </button>
-                    {order.dispatchType === 'direct' ? (
+                    </span>
+                    {order.dispatchType === 'direct' && (
                       <span className="inline-flex items-center gap-1 rounded-lg bg-blue-50 px-2 py-1 text-[11px] font-bold text-blue-700">
                         <Wrench className="h-3 w-3" /> 직접 출동
                       </span>
-                    ) : (
+                    )}
+                    {order.dispatchType === 'kakao' && (
                       <span className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-800">
-                        <MessageCircle className="h-3 w-3" /> 카톡
-                        {techName ? ` · ${techName}` : ' 오더'}
+                        <MessageCircle className="h-3 w-3" /> 배차
+                        {techName ? ` · ${techName}` : ''}
+                      </span>
+                    )}
+                    {order.scheduledAt && (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-extrabold text-emerald-800">
+                        <CalendarClock className="h-3 w-3" />
+                        {formatScheduleLabel(order.scheduledAt)}
                       </span>
                     )}
                   </div>
-                  <span className="flex items-center gap-1 text-[11px] font-medium text-slate-400">
+                  <span className="flex items-center gap-1 text-[11px] text-slate-400">
                     <Clock className="h-3 w-3" />
                     {formatShortDateTime(order.createdAt)}
                   </span>
@@ -309,12 +395,12 @@ export const OrdersTab: React.FC<Props> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 pl-5.5 text-xs text-slate-600">
-                    <span className="font-semibold text-slate-800">
+                    {order.customerName && (
+                      <span className="font-bold text-slate-900">{order.customerName}</span>
+                    )}
+                    <span className="font-semibold text-slate-700">
                       {order.customerPhone || '번호 없음'}
                     </span>
-                    {order.customerName && (
-                      <span className="text-slate-500">({order.customerName})</span>
-                    )}
                     {order.doorCode && (
                       <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700">
                         <KeyRound className="h-3 w-3" /> {order.doorCode}
@@ -323,7 +409,7 @@ export const OrdersTab: React.FC<Props> = ({
                   </div>
 
                   {order.symptom && (
-                    <p className="pl-5.5 text-xs text-slate-600 line-clamp-2">{order.symptom}</p>
+                    <p className="pl-5.5 text-xs font-medium text-slate-600">{order.symptom}</p>
                   )}
                   {order.memo && (
                     <p className="pl-5.5 text-[11px] text-slate-400 line-clamp-1">
@@ -332,89 +418,158 @@ export const OrdersTab: React.FC<Props> = ({
                   )}
                 </div>
 
-                {/* Finance & Settlement Strip */}
-                <div className="mt-3 flex items-center justify-between rounded-2xl bg-slate-50 px-3 py-2">
-                  <div className="flex items-center gap-3 text-xs">
-                    <div>
-                      <span className="text-[10px] text-slate-400 block">작업비</span>
-                      <span className="font-bold text-slate-800">
-                        {formatKRW(order.workAmount)}
-                      </span>
-                    </div>
-                    <div className="h-6 w-px bg-slate-200" />
-                    <div>
-                      <span className="text-[10px] text-slate-400 block">
-                        {order.dispatchType === 'direct' ? '내 순수익' : '오더 수수료'}
-                      </span>
-                      <span className="font-extrabold text-blue-700">{formatKRW(myRev)}</span>
-                    </div>
-                    <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 border border-slate-200">
-                      {PAYMENT_METHOD_LABELS[order.paymentMethod]}
-                    </span>
-                  </div>
-
-                  {order.status !== 'cancelled' && (
-                    <button
-                      type="button"
-                      onClick={() => handleToggleSettlement(order)}
-                      className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition ${
-                        order.settlementStatus === 'paid'
-                          ? 'bg-emerald-100 text-emerald-700'
-                          : receivable > 0
-                            ? 'bg-rose-100 text-rose-700'
-                            : 'bg-slate-200 text-slate-600'
-                      }`}
-                    >
-                      {order.settlementStatus === 'paid' ? (
+                {/* Finance, Receipt & Settlement Strip */}
+                {(order.workAmount > 0 ||
+                  order.commissionAmount > 0 ||
+                  order.receiptType !== 'none' ||
+                  order.status === 'completed') && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-slate-50 px-3 py-2">
+                    <div className="flex items-center gap-3 text-xs">
+                      <div>
+                        <span className="text-[10px] text-slate-400 block">작업비</span>
+                        <span className="font-bold text-slate-800">
+                          {formatKRW(order.workAmount)}
+                        </span>
+                      </div>
+                      {order.dispatchType !== 'undecided' && (
                         <>
-                          <CheckCircle2 className="h-3.5 w-3.5" /> 정산완료
-                        </>
-                      ) : (
-                        <>
-                          <AlertCircle className="h-3.5 w-3.5" /> 미정산
+                          <div className="h-6 w-px bg-slate-200" />
+                          <div>
+                            <span className="text-[10px] text-slate-400 block">
+                              {order.dispatchType === 'direct' ? '내 순수익' : '오더 수수료'}
+                            </span>
+                            <span className="font-extrabold text-blue-700">{formatKRW(myRev)}</span>
+                          </div>
                         </>
                       )}
-                    </button>
-                  )}
-                </div>
+                      <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 border border-slate-200">
+                        {PAYMENT_METHOD_LABELS[order.paymentMethod]}
+                      </span>
+                    </div>
 
-                {/* Quick Action Bar */}
-                <div className="mt-2.5 grid grid-cols-4 gap-1.5">
-                  <button
-                    type="button"
-                    disabled={!order.customerPhone}
-                    onClick={() => dialCustomerPhone(order.customerPhone)}
-                    className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40 active:bg-slate-200"
-                  >
-                    <Phone className="h-3.5 w-3.5" /> 전화
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!order.address}
-                    onClick={() => openMapForAddress(order.address, 'naver')}
-                    className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40 active:bg-slate-200"
-                  >
-                    <Navigation className="h-3.5 w-3.5" /> 길안내
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!order.address}
-                    onClick={async () => {
-                      await copyTextToClipboard(order.address);
-                      onNotify('현장 주소를 복사했습니다.');
-                    }}
-                    className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40 active:bg-slate-200"
-                  >
-                    <Copy className="h-3.5 w-3.5" /> 주소복사
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleQuickKakaoShare(order)}
-                    className="flex items-center justify-center gap-1 rounded-xl bg-[#FEE500] py-2 text-[11px] font-bold text-[#191919] active:brightness-95"
-                  >
-                    <Send className="h-3.5 w-3.5" /> 카톡전달
-                  </button>
-                </div>
+                    <div className="flex items-center gap-1.5">
+                      {order.receiptType !== 'none' && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleReceiptIssued(order)}
+                          className={`inline-flex items-center gap-1 rounded-xl px-2 py-1.5 text-[10px] font-bold ${
+                            order.receiptIssued
+                              ? 'bg-indigo-100 text-indigo-700'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          <FileCheck2 className="h-3 w-3" />
+                          {RECEIPT_TYPE_LABELS[order.receiptType]}{' '}
+                          {order.receiptIssued ? '발행완료' : '미발행'}
+                        </button>
+                      )}
+
+                      {order.status !== 'cancelled' && order.dispatchType !== 'undecided' && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSettlement(order)}
+                          className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold transition ${
+                            order.settlementStatus === 'paid'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : receivable > 0
+                                ? 'bg-rose-100 text-rose-700'
+                                : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {order.settlementStatus === 'paid' ? (
+                            <>
+                              <CheckCircle2 className="h-3.5 w-3.5" /> 정산완료
+                            </>
+                          ) : (
+                            <>
+                              <AlertCircle className="h-3.5 w-3.5" />{' '}
+                              {order.dispatchType === 'direct' ? '고객미수' : '수수료미정산'}
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Stage-Specific Quick Actions */}
+                {stageTab === 'pending' ? (
+                  <div className="mt-2.5 grid grid-cols-4 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleConfirmDirect(order)}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-blue-600 py-2 text-[11px] font-bold text-white active:bg-blue-700"
+                    >
+                      <Wrench className="h-3.5 w-3.5" /> 직접출동
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickKakaoShare(order)}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-[#FEE500] py-2 text-[11px] font-bold text-[#191919] active:brightness-95"
+                    >
+                      <Send className="h-3.5 w-3.5" /> 카톡배차
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!order.address}
+                      onClick={() => openMapForAddress(order.address, 'naver')}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40"
+                    >
+                      <Navigation className="h-3.5 w-3.5" /> 위치확인
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!order.customerPhone}
+                      onClick={() => dialCustomerPhone(order.customerPhone)}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40"
+                    >
+                      <Phone className="h-3.5 w-3.5" /> 전화
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-2.5 grid grid-cols-4 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!order.customerPhone}
+                      onClick={() => dialCustomerPhone(order.customerPhone)}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40"
+                    >
+                      <Phone className="h-3.5 w-3.5" /> 전화
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!order.address}
+                      onClick={() => openMapForAddress(order.address, 'naver')}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700 disabled:opacity-40"
+                    >
+                      <Navigation className="h-3.5 w-3.5" /> 길안내
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuickKakaoShare(order)}
+                      className="flex items-center justify-center gap-1 rounded-xl bg-[#FEE500] py-2 text-[11px] font-bold text-[#191919]"
+                    >
+                      <Send className="h-3.5 w-3.5" /> 카톡전달
+                    </button>
+                    {order.status !== 'completed' && order.status !== 'cancelled' ? (
+                      <button
+                        type="button"
+                        onClick={() => handleMarkCompleted(order)}
+                        className="flex items-center justify-center gap-1 rounded-xl bg-emerald-600 py-2 text-[11px] font-bold text-white active:bg-emerald-700"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" /> 완료처리
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onEditOrder(order)}
+                        className="flex items-center justify-center gap-1 rounded-xl bg-slate-100 py-2 text-[11px] font-bold text-slate-700"
+                      >
+                        상세수정
+                      </button>
+                    )}
+                  </div>
+                )}
               </article>
             );
           })}

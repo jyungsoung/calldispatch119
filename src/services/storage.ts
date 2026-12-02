@@ -4,6 +4,7 @@ import {
   OrderRecord,
   Technician,
 } from '../types/domain';
+import { migrateOrderRecord } from '../utils/backup';
 
 const KEYS = {
   ORDERS: 'drain119_orders_v1',
@@ -22,7 +23,9 @@ function safeReadJson<T>(key: string, fallback: T): T {
 }
 
 export function loadOrders(): OrderRecord[] {
-  return safeReadJson<OrderRecord[]>(KEYS.ORDERS, []);
+  const raw = safeReadJson<Record<string, unknown>[]>(KEYS.ORDERS, []);
+  if (!Array.isArray(raw)) return [];
+  return raw.map(migrateOrderRecord);
 }
 
 export function saveOrders(orders: OrderRecord[]): void {
@@ -83,19 +86,46 @@ export function createDemoData(): { orders: OrderRecord[]; technicians: Technici
     createdAt: now - 20 * day,
   };
 
+  const tomorrow15 = new Date(now + day);
+  tomorrow15.setHours(15, 0, 0, 0);
+
   const orders: OrderRecord[] = [
+    {
+      id: 'ord_demo_0',
+      createdAt: now - 30 * 60 * 1000,
+      updatedAt: now - 30 * 60 * 1000,
+      scheduledAt: tomorrow15.getTime(),
+      customerPhone: '010-7272-5908',
+      normalizedPhone: '01072725908',
+      customerName: '유기용 광주방수',
+      address: '송파구 신천동 1차 장미아파트 8동 908호',
+      doorCode: '',
+      symptom: '내시경 점검 / 하수구 역류',
+      dispatchType: 'undecided',
+      status: 'pending_decision',
+      workAmount: 700000,
+      expenseAmount: 0,
+      commissionMode: 'percent',
+      commissionRate: 0,
+      commissionAmount: 0,
+      paymentMethod: 'transfer',
+      receiptType: 'tax_invoice',
+      receiptIssued: false,
+      settlementStatus: 'unpaid',
+      memo: '견적서 발송 완료, 내일 오후 3시 약속',
+    },
     {
       id: 'ord_demo_1',
       createdAt: now - 2 * hour,
       updatedAt: now - 1 * hour,
       callTimestamp: now - 2 * hour - 5 * 60 * 1000,
+      scheduledAt: now - 1.5 * hour,
       customerPhone: '010-3829-1142',
       normalizedPhone: '01038291142',
       customerName: '이민정 고객님',
       address: '서울시 강남구 역삼동 724-12 현대빌라 302호',
       doorCode: '#2480*',
-      symptom: '주방 싱크대 하수구 막힘 및 역류',
-      rawSmsBody: '서울시 강남구 역삼동 724-12 현대빌라 302호\n현관 비번 #2480*\n싱크대 물이 전혀 안 내려가고 역류합니다',
+      symptom: '싱크대 막힘 / 하수구 역류',
       dispatchType: 'direct',
       status: 'completed',
       workAmount: 180000,
@@ -104,9 +134,11 @@ export function createDemoData(): { orders: OrderRecord[]; technicians: Technici
       commissionRate: 0,
       commissionAmount: 0,
       paymentMethod: 'transfer',
+      receiptType: 'cash_receipt',
+      receiptIssued: true,
       settlementStatus: 'paid',
       settledAt: now - 30 * 60 * 1000,
-      memo: '전동 스프링 + 석션 작업 완료, 재발 방지 안내함',
+      memo: '전동 스프링 + 석션 작업 완료',
     },
     {
       id: 'ord_demo_2',
@@ -118,8 +150,7 @@ export function createDemoData(): { orders: OrderRecord[]; technicians: Technici
       customerName: '',
       address: '서울시 송파구 잠실동 212-8 리센츠 205동 1402호',
       doorCode: '종 1402*1234',
-      symptom: '화장실 변기 막힘, 오늘 오후 방문 희망',
-      rawSmsBody: '송파구 잠실동 212-8 리센츠 205동 1402호 입니다. 현관 종 1402*1234 변기가 막혔어요',
+      symptom: '변기 막힘',
       dispatchType: 'kakao',
       technicianId: tech1.id,
       technicianNameSnapshot: tech1.name,
@@ -131,8 +162,10 @@ export function createDemoData(): { orders: OrderRecord[]; technicians: Technici
       commissionRate: 30,
       commissionAmount: 45000,
       paymentMethod: 'transfer',
+      receiptType: 'none',
+      receiptIssued: false,
       settlementStatus: 'unpaid',
-      memo: '김철수 기사님 작업 완료 보고 받음 (수수료 입금 대기)',
+      memo: '김철수 기사님 완료 보고 (수수료 입금 대기)',
     },
     {
       id: 'ord_demo_3',
@@ -143,7 +176,7 @@ export function createDemoData(): { orders: OrderRecord[]; technicians: Technici
       customerName: '분당 카페 사장님',
       address: '경기도 성남시 분당구 정자동 178-1 상가 1층 104호',
       doorCode: '',
-      symptom: '매장 주방 배관 고압세척 요청',
+      symptom: '고압세척',
       dispatchType: 'kakao',
       technicianId: tech2.id,
       technicianNameSnapshot: tech2.name,
@@ -155,30 +188,10 @@ export function createDemoData(): { orders: OrderRecord[]; technicians: Technici
       commissionRate: 0,
       commissionAmount: 40000,
       paymentMethod: 'transfer',
+      receiptType: 'tax_invoice',
+      receiptIssued: true,
       settlementStatus: 'unpaid',
       memo: '정액 오더비 4만원 약정',
-    },
-    {
-      id: 'ord_demo_4',
-      createdAt: now - 2 * day,
-      updatedAt: now - 2 * day + 2 * hour,
-      customerPhone: '010-4478-9021',
-      normalizedPhone: '01044789021',
-      customerName: '',
-      address: '서울시 서초구 서초동 1542-5 대우빌딩 지하1층 식당',
-      doorCode: '',
-      symptom: '우수관 역류 및 악취 점검',
-      dispatchType: 'direct',
-      status: 'completed',
-      workAmount: 250000,
-      expenseAmount: 20000,
-      commissionMode: 'percent',
-      commissionRate: 0,
-      commissionAmount: 0,
-      paymentMethod: 'card',
-      settlementStatus: 'paid',
-      settledAt: now - 2 * day + 2 * hour,
-      memo: '카드 단말기 결제 완료',
     },
   ];
 

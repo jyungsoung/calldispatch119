@@ -16,7 +16,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(CallSmsBridgePlugin.class);
-        captureInitialShareIntent(getIntent());
+        AddressNotificationHelper.ensureChannel(this);
+        captureLaunchIntent(getIntent());
         super.onCreate(savedInstanceState);
         configureSystemBarsAndInsets();
     }
@@ -42,13 +43,24 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void captureInitialShareIntent(Intent intent) {
+    private void captureLaunchIntent(Intent intent) {
         if (intent == null) return;
         if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
             String text = intent.getStringExtra(Intent.EXTRA_TEXT);
             if (text != null && !text.trim().isEmpty()) {
                 CallSmsBridgePlugin.setPendingSharedText(text.trim());
             }
+            return;
+        }
+        String notifBody = intent.getStringExtra(AddressNotificationHelper.EXTRA_BODY);
+        if (notifBody != null && !notifBody.trim().isEmpty()) {
+            CallSmsBridgePlugin.setPendingNotificationSms(
+                intent.getStringExtra(AddressNotificationHelper.EXTRA_SMS_ID),
+                intent.getStringExtra(AddressNotificationHelper.EXTRA_SENDER),
+                notifBody.trim(),
+                intent.getLongExtra(AddressNotificationHelper.EXTRA_TIMESTAMP, System.currentTimeMillis()),
+                intent.getStringExtra(AddressNotificationHelper.EXTRA_SOURCE)
+            );
         }
     }
 }

@@ -1,13 +1,11 @@
 import {
   CallLogEntry,
-  MatchedCallSms,
+  EnrichedSmsItem,
   OrderRecord,
   ParsedSmsInfo,
   SmsEntry,
-  StandaloneAddressSms,
 } from '../types/domain';
-import { extractPhoneFromText, normalizePhone } from './phone';
-import { toDateKey } from './finance';
+import { extractPhoneFromText, formatPhone, normalizePhone } from './phone';
 
 const PROVINCE_OR_CITY_PREFIX =
   /(?:서울(?:특별시|시)?|부산(?:광역시|시)?|대구(?:광역시|시)?|인천(?:광역시|시)?|광주(?:광역시|시)?|대전(?:광역시|시)?|울산(?:광역시|시)?|세종(?:특별자치시|시)?|경기(?:도)?|강원(?:특별자치도|도)?|충북|충청북도|충남|충청남도|전북|전북특별자치도|전라북도|전남|전라남도|경북|경상북도|경남|경상남도|제주(?:특별자치도|도)?)/;
@@ -20,11 +18,15 @@ const DOOR_CODE_PATTERNS = [
   /([#*]?\d{4,8}[#*])/,
 ];
 
+const NOISE_SMS_PATTERN =
+  /(?:인증번호|본인확인|승인금액|체크카드|신용카드|일시불|할부|출금\s*\d|입금\s*\d|잔액\s*\d|\[광고\]|\(광고\)|무료수신거부|무료거부|운송장|배송완료|택배가\s*도착|쿠팡|CJ대한통운|로젠택배|한진택배|우체국택배)/;
+
 const SYMPTOM_KEYWORDS = [
   '막힘',
   '막혔',
   '역류',
   '누수',
+  '방수',
   '싱크대',
   '하수구',
   '변기',
@@ -57,11 +59,15 @@ function cleanLine(line: string): string {
     .trim();
 }
 
+export function isNoiseSms(rawBody: string): boolean {
+  const text = rawBody.trim();
+  if (!text) return true;
+  return NOISE_SMS_PATTERN.test(text);
+}
+
 function isLikelyAddressLine(line: string): boolean {
   if (!line || line.length < 4) return false;
-  if (/(?:인증번호|승인|결제|출금|입금|잔액|Web발신.*광고|\[광고\])/.test(line)) {
-    return false;
-  }
+  if (NOISE_SMS_PATTERN.test(line)) return false;
   if (PROVINCE_OR_CITY_PREFIX.test(line)) return true;
   if (/[가-힣0-9]+(?:로|길|대로)\s*\d+/.test(line)) return true;
   if (/[가-힣]{1,6}(?:시|군|구)\s+[가-힣0-9]{1,8}(?:동|읍|면|리|가)/.test(line)) return true;
@@ -94,11 +100,7 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
     };
   }
 
-  if (
-    /(?:인증번호|본인확인|승인금액|체크카드|신용카드|\[Web발신\].*인증|\[광고\]|무료수신거부)/.test(
-      normalizedBody,
-    )
-  ) {
+  if (isNoiseSms(normalizedBody)) {
     return {
       address: '',
       doorCode: '',
@@ -205,171 +207,94 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
 }
 
 /**
- * Deduplicates/groups repeated calls from the same phone number on the same day,
- * keeping the most recent call record and counting how many calls occurred.
+ * SMS-FIRST enrichment:
+ * - Includes ALL incoming SMS/LMS/채팅+ messages (NEVER excludes saved contacts!).
+ * - Attaches recent call context ONLY when exact normalized phone OR exact saved contact name matches
+ *   within [-72h, +24h] of the SMS. ZERO false/guess matching!
+ * - Resolves phone & saved contact name cleanly even when 채팅+ notification only had contact name.
  */
-export function groupCallsByPhoneAndDay(
-  calls: CallLogEntry[],
-): { call: CallLogEntry; callCount: number }[] {
-  const sorted = [...calls].sort((a, b) => b.timestamp - a.timestamp);
-  const grouped: { call: CallLogEntry; callCount: number }[] = [];
-  const keyToIndex = new Map<string, number>();
-
-  for (const call of sorted) {
-    const phoneKey = call.normalizedPhone || call.phoneNumber || call.id;
-    const dayKey = toDateKey(call.timestamp);
-    const groupKey = `${phoneKey}|${dayKey}`;
-
-    const existingIdx = keyToIndex.get(groupKey);
-    if (existingIdx !== undefined) {
-      grouped[existingIdx].callCount += 1;
-      // Prefer keeping a non-empty contactName if the newest entry lacked it
-      if (!grouped[existingIdx].call.contactName && call.contactName) {
-        grouped[existingIdx].call = {
-          ...grouped[existingIdx].call,
-          contactName: call.contactName,
-        };
-      }
-      // Prefer keeping incoming duration if newest call was 0s callback
-      if (
-        grouped[existingIdx].call.durationSeconds === 0 &&
-        call.durationSeconds > 0 &&
-        call.callType === 'incoming'
-      ) {
-        grouped[existingIdx].call = {
-          ...grouped[existingIdx].call,
-          callType: 'incoming',
-          durationSeconds: call.durationSeconds,
-        };
-      }
-    } else {
-      keyToIndex.set(groupKey, grouped.length);
-      grouped.push({ call, callCount: 1 });
-    }
-  }
-
-  return grouped;
-}
-
-/**
- * STRICT call-to-SMS matcher:
- * - Groups repeated same-day calls per phone number.
- * - Matches an SMS to a call ONLY when the sender has the EXACT same normalized phone number
- *   or exact saved contact name (within [-24h, +72h]).
- * - NEVER guesses/attaches an unrelated person's SMS to another caller!
- */
-export function matchCallsWithSms(
-  calls: CallLogEntry[],
+export function enrichSmsWithCallContext(
   smsList: SmsEntry[],
+  calls: CallLogEntry[],
   existingOrders: OrderRecord[],
-): MatchedCallSms[] {
-  const groupedCalls = groupCallsByPhoneAndDay(calls);
+): EnrichedSmsItem[] {
   const sortedSms = [...smsList].sort((a, b) => b.timestamp - a.timestamp);
-  const parsedSmsCache = new Map<string, ParsedSmsInfo>();
+  const sortedCalls = [...calls].sort((a, b) => b.timestamp - a.timestamp);
 
-  const getParsed = (sms: SmsEntry): ParsedSmsInfo => {
-    const cached = parsedSmsCache.get(sms.id);
-    if (cached) return cached;
-    const parsed = parseKoreanAddressSms(sms.body);
-    parsedSmsCache.set(sms.id, parsed);
-    return parsed;
-  };
-
-  const ordersByPhone = new Map<string, OrderRecord[]>();
-  const orderBySourceCallId = new Map<string, OrderRecord>();
-  const orderBySourceSmsId = new Map<string, OrderRecord>();
+  const ordersByPhone = new Map<string, number>();
+  const ordersByName = new Map<string, number>();
+  const orderBySmsId = new Map<string, OrderRecord>();
 
   for (const order of existingOrders) {
     if (order.normalizedPhone) {
-      const list = ordersByPhone.get(order.normalizedPhone) ?? [];
-      list.push(order);
-      ordersByPhone.set(order.normalizedPhone, list);
+      ordersByPhone.set(
+        order.normalizedPhone,
+        (ordersByPhone.get(order.normalizedPhone) ?? 0) + 1,
+      );
     }
-    if (order.sourceCallId) {
-      orderBySourceCallId.set(order.sourceCallId, order);
+    if (order.customerName?.trim()) {
+      const k = order.customerName.trim();
+      ordersByName.set(k, (ordersByName.get(k) ?? 0) + 1);
     }
-    if (order.sourceSmsId) {
-      orderBySourceSmsId.set(order.sourceSmsId, order);
-    }
-  }
-
-  return groupedCalls.map(({ call, callCount }) => {
-    const sameSenderCandidates: { sms: SmsEntry; reason: 'same_phone' | 'same_contact_name' }[] =
-      [];
-
-    for (const sms of sortedSms) {
-      const withinWindow =
-        sms.timestamp >= call.timestamp - 24 * 60 * 60 * 1000 &&
-        sms.timestamp <= call.timestamp + 72 * 60 * 60 * 1000;
-      if (!withinWindow) continue;
-
-      if (
-        call.normalizedPhone &&
-        call.normalizedPhone.length >= 7 &&
-        sms.normalizedPhone === call.normalizedPhone
-      ) {
-        sameSenderCandidates.push({ sms, reason: 'same_phone' });
-        continue;
-      }
-
-      const smsName = (sms.senderName || '').trim();
-      const smsFallbackName =
-        sms.normalizedPhone.length < 7 ? sms.phoneNumber.trim() : '';
-      const contactName = (call.contactName || '').trim();
-      if (contactName && (smsName === contactName || smsFallbackName === contactName)) {
-        sameSenderCandidates.push({ sms, reason: 'same_contact_name' });
-      }
-    }
-
-    // Prefer a message from the same sender that contains a detected address
-    const bestAddressCandidate = sameSenderCandidates.find(
-      (c) => getParsed(c.sms).hasAddressConfidence,
-    );
-    const chosen = bestAddressCandidate ?? sameSenderCandidates[0];
-
-    const existingList = ordersByPhone.get(call.normalizedPhone) ?? [];
-    const linked =
-      orderBySourceCallId.get(call.id) ??
-      (chosen ? orderBySourceSmsId.get(chosen.sms.id) : undefined);
-
-    return {
-      call,
-      callCount,
-      matchedSms: chosen?.sms,
-      matchReason: chosen?.reason,
-      parsedSms: chosen ? getParsed(chosen.sms) : undefined,
-      existingOrderCount: existingList.length,
-      alreadyLinkedOrderId: linked?.id,
-    };
-  });
-}
-
-/**
- * Returns address-containing SMS messages that were NOT matched to any call in matchedCalls
- * (e.g., customer texted without calling first, or texted from a different family member's phone).
- */
-export function findStandaloneAddressSms(
-  smsList: SmsEntry[],
-  matchedCalls: MatchedCallSms[],
-  existingOrders: OrderRecord[],
-): StandaloneAddressSms[] {
-  const matchedSmsIds = new Set(
-    matchedCalls.map((m) => m.matchedSms?.id).filter(Boolean) as string[],
-  );
-  const orderBySmsId = new Map<string, OrderRecord>();
-  for (const order of existingOrders) {
     if (order.sourceSmsId) {
       orderBySmsId.set(order.sourceSmsId, order);
     }
   }
 
-  return [...smsList]
-    .sort((a, b) => b.timestamp - a.timestamp)
-    .filter((sms) => !matchedSmsIds.has(sms.id))
-    .map((sms) => ({
+  return sortedSms.map((sms) => {
+    const noise = isNoiseSms(sms.body);
+    const parsed = parseKoreanAddressSms(sms.body);
+
+    const smsNormPhone = sms.normalizedPhone.length >= 7 ? sms.normalizedPhone : '';
+    const smsContactName = (
+      sms.senderName ||
+      (smsNormPhone ? '' : sms.phoneNumber) ||
+      ''
+    ).trim();
+
+    // Find closest recent call from the EXACT same phone or EXACT same contact name
+    let relatedCall: CallLogEntry | undefined;
+    for (const call of sortedCalls) {
+      const withinWindow =
+        call.timestamp >= sms.timestamp - 72 * 60 * 60 * 1000 &&
+        call.timestamp <= sms.timestamp + 24 * 60 * 60 * 1000;
+      if (!withinWindow) continue;
+
+      if (smsNormPhone && call.normalizedPhone === smsNormPhone) {
+        relatedCall = call;
+        break;
+      }
+      if (smsContactName && call.contactName && call.contactName.trim() === smsContactName) {
+        relatedCall = call;
+        break;
+      }
+    }
+
+    const rawBestPhone =
+      (smsNormPhone ? sms.phoneNumber : '') ||
+      relatedCall?.phoneNumber ||
+      parsed.phoneInBody ||
+      '';
+    const resolvedPhone = formatPhone(rawBestPhone);
+    const resolvedNormalizedPhone = normalizePhone(resolvedPhone);
+    const resolvedName = (smsContactName || relatedCall?.contactName || '').trim();
+
+    const phoneHistoryCount = resolvedNormalizedPhone
+      ? (ordersByPhone.get(resolvedNormalizedPhone) ?? 0)
+      : 0;
+    const nameHistoryCount = resolvedName ? (ordersByName.get(resolvedName) ?? 0) : 0;
+    const existingOrderCount = Math.max(phoneHistoryCount, nameHistoryCount);
+
+    return {
       sms,
-      parsed: parseKoreanAddressSms(sms.body),
+      parsed,
+      isNoise: noise,
+      relatedCall,
+      resolvedPhone,
+      resolvedNormalizedPhone,
+      resolvedName,
+      existingOrderCount,
       alreadyLinkedOrderId: orderBySmsId.get(sms.id)?.id,
-    }))
-    .filter((item) => item.parsed.hasAddressConfidence);
+    };
+  });
 }

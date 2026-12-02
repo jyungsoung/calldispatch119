@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import {
+  Bell,
   Database,
   Download,
   FileSpreadsheet,
@@ -17,10 +18,7 @@ import {
 } from '../types/domain';
 import { createJsonBackup, exportOrdersToCsv, parseJsonBackup } from '../utils/backup';
 import { buildKakaoDispatchMessage } from '../utils/kakaoFormatter';
-import {
-  exportTextFile,
-  NativePermissionStatus,
-} from '../services/androidBridge';
+import { exportTextFile, NativePermissionStatus } from '../services/androidBridge';
 
 interface Props {
   orders: OrderRecord[];
@@ -28,6 +26,8 @@ interface Props {
   settings: DispatchTemplateSettings;
   permissions: NativePermissionStatus;
   onChangeSettings: (next: DispatchTemplateSettings) => void;
+  onToggleAddressAlert: (enabled: boolean) => void;
+  onSendTestAlert: () => void;
   onRestoreBackup: (backup: AppDataBackup) => void;
   onLoadDemoData: () => void;
   onClearAllData: () => void;
@@ -42,6 +42,8 @@ export const SettingsTab: React.FC<Props> = ({
   settings,
   permissions,
   onChangeSettings,
+  onToggleAddressAlert,
+  onSendTestAlert,
   onRestoreBackup,
   onLoadDemoData,
   onClearAllData,
@@ -53,11 +55,12 @@ export const SettingsTab: React.FC<Props> = ({
 
   const samplePreview = buildKakaoDispatchMessage(
     {
-      customerPhone: '010-1234-5678',
-      customerName: '홍길동 고객님',
-      address: '서울시 강남구 역삼동 123-45 현대빌라 302호',
+      customerPhone: '010-7272-5908',
+      customerName: '유기용 광주방수',
+      address: '송파구 신천동 1차 장미아파트 8동 908호',
       doorCode: '#1234*',
-      symptom: '주방 싱크대 역류, 당일 출동 요청',
+      symptom: '내시경 점검 / 하수구 역류',
+      scheduledAt: Date.now() + 24 * 60 * 60 * 1000,
       createdAt: Date.now(),
       memo: '주차 가능, 도착 10분 전 연락 요청',
     },
@@ -88,7 +91,7 @@ export const SettingsTab: React.FC<Props> = ({
         const parsed = parseJsonBackup(String(reader.result ?? ''));
         if (
           window.confirm(
-            `백업 파일(접수 ${parsed.orders.length}건, 기사 ${parsed.technicians.length}명)을 불러와 현재 데이터를 복원할까요?`,
+            `백업 파일(오더 ${parsed.orders.length}건, 기사 ${parsed.technicians.length}명)을 불러와 현재 데이터를 복원할까요?`,
           )
         ) {
           onRestoreBackup(parsed);
@@ -104,11 +107,117 @@ export const SettingsTab: React.FC<Props> = ({
 
   return (
     <div className="space-y-4 pb-24">
-      {/* 1. KakaoTalk Order Template Settings */}
+      {/* 1. New Address SMS Alert Settings */}
+      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
+        <div className="flex items-center gap-2">
+          <Bell className="h-4 w-4 text-blue-600" />
+          <h3 className="text-sm font-bold text-slate-900">새 주소 문자 도착 알림</h3>
+        </div>
+        <p className="text-xs text-slate-500">
+          고객이나 거래처(주소록 저장 번호 포함)로부터 주소가 담긴 문자(SMS/LMS/채팅+)가 오면
+          상단 알림을 띄워 바로 오더를 등록할 수 있습니다. (카톡 알림 제외)
+        </p>
+
+        <label className="flex items-center justify-between rounded-2xl bg-slate-50 px-3.5 py-3 text-xs font-bold text-slate-800">
+          <span>새 주소 문자 도착 시 앱 알림 띄우기</span>
+          <input
+            type="checkbox"
+            checked={permissions.addressAlertEnabled}
+            onChange={(e) => onToggleAddressAlert(e.target.checked)}
+            className="h-5 w-5 rounded accent-blue-600"
+          />
+        </label>
+
+        {permissions.isNativeAndroid && (
+          <button
+            type="button"
+            onClick={onSendTestAlert}
+            className="w-full rounded-xl bg-blue-600 py-2.5 text-xs font-bold text-white shadow-xs active:bg-blue-700"
+          >
+            상단 알림 테스트 보내기 (눌러서 바로 등록 확인)
+          </button>
+        )}
+      </section>
+
+      {/* 2. Android Permissions Status */}
+      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-2.5">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="h-4 w-4 text-indigo-600" />
+          <h3 className="text-sm font-bold text-slate-900">안드로이드 권한 · 연동 상태</h3>
+        </div>
+        <div className="rounded-2xl bg-slate-50 p-3 text-xs space-y-1.5">
+          <div className="flex justify-between">
+            <span className="text-slate-600">실행 환경</span>
+            <span className="font-bold text-slate-900">
+              {permissions.isNativeAndroid ? '안드로이드 앱 (v2.0.0)' : '웹 브라우저 미리보기'}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">문자(SMS/LMS) 읽기 권한</span>
+            <span
+              className={`font-bold ${
+                permissions.sms === 'granted' ? 'text-emerald-600' : 'text-amber-600'
+              }`}
+            >
+              {permissions.sms === 'granted' ? '허용됨' : '미허용'}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">통화기록(참고 매칭) 권한</span>
+            <span
+              className={`font-bold ${
+                permissions.callLog === 'granted' ? 'text-emerald-600' : 'text-amber-600'
+              }`}
+            >
+              {permissions.callLog === 'granted' ? '허용됨' : '미허용'}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">앱 알림 표시 권한</span>
+            <span
+              className={`font-bold ${
+                permissions.notifications === 'granted' ? 'text-emerald-600' : 'text-amber-600'
+              }`}
+            >
+              {permissions.notifications === 'granted' ? '허용됨' : '미허용'}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">삼성 채팅+(RCS) 알림 접근</span>
+            <span
+              className={`font-bold ${
+                permissions.notificationAccess ? 'text-emerald-600' : 'text-amber-600'
+              }`}
+            >
+              {permissions.notificationAccess ? '허용됨' : '미허용'}
+            </span>
+          </div>
+        </div>
+        {permissions.isNativeAndroid && (
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onRequestPermissions}
+              className="rounded-xl border border-indigo-200 bg-indigo-50 py-2 text-xs font-bold text-indigo-700"
+            >
+              문자·통화·알림 권한 요청
+            </button>
+            <button
+              type="button"
+              onClick={onOpenNotificationAccess}
+              className="rounded-xl border border-violet-200 bg-violet-50 py-2 text-xs font-bold text-violet-700"
+            >
+              채팅+ 알림접근 설정
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* 3. KakaoTalk Order Template Settings */}
       <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
         <div className="flex items-center gap-2">
           <MessageSquareCode className="h-4 w-4 text-amber-600" />
-          <h3 className="text-sm font-bold text-slate-900">카톡 오더 양식 설정</h3>
+          <h3 className="text-sm font-bold text-slate-900">카톡 배차 양식 설정</h3>
         </div>
 
         <div className="space-y-2.5">
@@ -136,7 +245,8 @@ export const SettingsTab: React.FC<Props> = ({
               [
                 ['includePhone', '고객 연락처 포함'],
                 ['includeDoorCode', '현관 비번 포함'],
-                ['includeReceivedTime', '접수 시각 포함'],
+                ['includeScheduledTime', '방문 약속일시 포함'],
+                ['includeReceivedTime', '등록 시각 포함'],
                 ['includeMemo', '비고/메모 포함'],
               ] as [keyof DispatchTemplateSettings, string][]
             ).map(([key, label]) => (
@@ -169,15 +279,14 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* 2. Excel / JSON Backup */}
+      {/* 4. Excel / JSON Backup */}
       <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-3">
         <div className="flex items-center gap-2">
           <Database className="h-4 w-4 text-blue-600" />
           <h3 className="text-sm font-bold text-slate-900">데이터 내보내기 및 백업</h3>
         </div>
         <p className="text-xs text-slate-500">
-          현재 기기에 접수 기록 {orders.length}건, 기사님 {technicians.length}명이 로컬 저장되어
-          있습니다.
+          현재 기기에 오더 {orders.length}건, 기사님 {technicians.length}명이 저장되어 있습니다.
         </p>
 
         <div className="space-y-2">
@@ -218,71 +327,7 @@ export const SettingsTab: React.FC<Props> = ({
         </div>
       </section>
 
-      {/* 3. Android Permissions Status */}
-      <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-2.5">
-        <div className="flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-indigo-600" />
-          <h3 className="text-sm font-bold text-slate-900">안드로이드 연동 상태</h3>
-        </div>
-        <div className="rounded-2xl bg-slate-50 p-3 text-xs space-y-1.5">
-          <div className="flex justify-between">
-            <span className="text-slate-600">실행 환경</span>
-            <span className="font-bold text-slate-900">
-              {permissions.isNativeAndroid ? '안드로이드 네이티브 앱' : '웹 브라우저 미리보기'}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-slate-600">통화목록(CallLog) 권한</span>
-            <span
-              className={`font-bold ${
-                permissions.callLog === 'granted' ? 'text-emerald-600' : 'text-amber-600'
-              }`}
-            >
-              {permissions.callLog === 'granted' ? '허용됨' : '미허용'}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-slate-600">문자(SMS/LMS) 읽기 권한</span>
-            <span
-              className={`font-bold ${
-                permissions.sms === 'granted' ? 'text-emerald-600' : 'text-amber-600'
-              }`}
-            >
-              {permissions.sms === 'granted' ? '허용됨' : '미허용'}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-slate-600">채팅+(RCS) 문자 알림 수집</span>
-            <span
-              className={`font-bold ${
-                permissions.notificationAccess ? 'text-emerald-600' : 'text-amber-600'
-              }`}
-            >
-              {permissions.notificationAccess ? '허용됨' : '미허용'}
-            </span>
-          </div>
-        </div>
-        {permissions.isNativeAndroid && (
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={onRequestPermissions}
-              className="rounded-xl border border-indigo-200 bg-indigo-50 py-2 text-xs font-bold text-indigo-700"
-            >
-              통화·문자 권한 요청
-            </button>
-            <button
-              type="button"
-              onClick={onOpenNotificationAccess}
-              className="rounded-xl border border-violet-200 bg-violet-50 py-2 text-xs font-bold text-violet-700"
-            >
-              채팅+ 알림접근 설정
-            </button>
-          </div>
-        )}
-      </section>
-
-      {/* 4. Demo / Reset */}
+      {/* 5. Demo / Reset */}
       <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-2">
         <h3 className="text-xs font-bold text-slate-500">테스트 / 초기화</h3>
         <div className="grid grid-cols-2 gap-2">
@@ -303,7 +348,7 @@ export const SettingsTab: React.FC<Props> = ({
             onClick={() => {
               if (
                 window.confirm(
-                  '정말 모든 접수 기록과 기사님 데이터를 삭제할까요? 삭제 전 JSON 백업을 권장합니다.',
+                  '정말 모든 오더 기록과 기사님 데이터를 삭제할까요? 삭제 전 JSON 백업을 권장합니다.',
                 )
               ) {
                 onClearAllData();

@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  CalendarClock,
   Check,
   ClipboardPaste,
+  Clock,
   Copy,
   MessageCircle,
   Send,
@@ -20,12 +22,15 @@ import {
   OrderStatus,
   PAYMENT_METHOD_LABELS,
   PaymentMethod,
+  RECEIPT_TYPE_LABELS,
+  ReceiptType,
+  SYMPTOM_PRESETS,
   SettlementStatus,
   Technician,
 } from '../types/domain';
 import { parseKoreanAddressSms } from '../utils/addressParser';
 import { calculateCommission, formatKRW } from '../utils/finance';
-import { buildKakaoDispatchMessage } from '../utils/kakaoFormatter';
+import { buildKakaoDispatchMessage, formatScheduleLabel } from '../utils/kakaoFormatter';
 import { formatPhone, normalizePhone } from '../utils/phone';
 import { copyTextToClipboard, shareOrderToKakaoTalk } from '../services/androidBridge';
 import { generateId } from '../services/storage';
@@ -55,7 +60,25 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
-const QUICK_AMOUNTS = [100000, 150000, 200000, 250000, 300000];
+const QUICK_AMOUNTS = [100000, 150000, 200000, 300000, 500000, 700000];
+
+function toDatetimeLocalValue(ts?: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day}T${hh}:${mi}`;
+}
+
+function makePresetSchedule(dayOffset: number, hour: number): number {
+  const d = new Date();
+  d.setDate(d.getDate() + dayOffset);
+  d.setHours(hour, 0, 0, 0);
+  return d.getTime();
+}
 
 export const OrderFormModal: React.FC<Props> = ({
   draft,
@@ -83,12 +106,14 @@ export const OrderFormModal: React.FC<Props> = ({
     existing?.rawSmsBody ?? prefill?.rawSmsBody ?? '',
   );
 
+  const [scheduledAt, setScheduledAt] = useState<number | undefined>(existing?.scheduledAt);
+
   const [dispatchType, setDispatchType] = useState<DispatchType>(
-    existing?.dispatchType ?? 'direct',
+    existing?.dispatchType ?? 'undecided',
   );
   const [technicianId, setTechnicianId] = useState<string>(existing?.technicianId ?? '');
   const [dispatchedAt, setDispatchedAt] = useState<number | undefined>(existing?.dispatchedAt);
-  const [status, setStatus] = useState<OrderStatus>(existing?.status ?? 'received');
+  const [status, setStatus] = useState<OrderStatus>(existing?.status ?? 'pending_decision');
 
   const [workAmount, setWorkAmount] = useState<number>(existing?.workAmount ?? 0);
   const [expenseAmount, setExpenseAmount] = useState<number>(existing?.expenseAmount ?? 0);
@@ -106,6 +131,8 @@ export const OrderFormModal: React.FC<Props> = ({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(
     existing?.paymentMethod ?? 'transfer',
   );
+  const [receiptType, setReceiptType] = useState<ReceiptType>(existing?.receiptType ?? 'none');
+  const [receiptIssued, setReceiptIssued] = useState<boolean>(existing?.receiptIssued ?? false);
   const [settlementStatus, setSettlementStatus] = useState<SettlementStatus>(
     existing?.settlementStatus ?? 'unpaid',
   );
@@ -119,19 +146,34 @@ export const OrderFormModal: React.FC<Props> = ({
     [technicians, technicianId],
   );
 
-  // Recalculate commission when workAmount / mode / rate changes (unless user manually typed custom commission)
   useEffect(() => {
     if (dispatchType !== 'kakao') return;
     if (commissionManuallyEdited) return;
-    const calc = calculateCommission(
-      workAmount,
-      commissionMode,
-      commissionMode === 'percent' ? commissionRate : commissionAmount,
-    );
     if (commissionMode === 'percent') {
-      setCommissionAmount(calc);
+      setCommissionAmount(calculateCommission(workAmount, 'percent', commissionRate));
     }
   }, [workAmount, commissionMode, commissionRate, dispatchType, commissionManuallyEdited]);
+
+  const handleSelectDispatchType = (next: DispatchType) => {
+    setDispatchType(next);
+    if (next === 'undecided') {
+      if (status === 'scheduled') setStatus('pending_decision');
+    } else if (status === 'pending_decision') {
+      setStatus('scheduled');
+    }
+  };
+
+  const handleToggleSymptomPreset = (preset: string) => {
+    const parts = symptom
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.includes(preset)) {
+      setSymptom(parts.filter((p) => p !== preset).join(' / '));
+    } else {
+      setSymptom([...parts, preset].join(' / '));
+    }
+  };
 
   const handleSelectTech = (tech: Technician) => {
     setTechnicianId(tech.id);
@@ -170,6 +212,7 @@ export const OrderFormModal: React.FC<Props> = ({
           address: address.trim(),
           doorCode: doorCode.trim(),
           symptom: symptom.trim(),
+          scheduledAt,
           createdAt,
           memo: memo.trim(),
         },
@@ -182,6 +225,7 @@ export const OrderFormModal: React.FC<Props> = ({
       address,
       doorCode,
       symptom,
+      scheduledAt,
       createdAt,
       memo,
       templateSettings,
@@ -197,8 +241,8 @@ export const OrderFormModal: React.FC<Props> = ({
   const handleSendKakao = async () => {
     const res = await shareOrderToKakaoTalk(kakaoPreview);
     setDispatchedAt(Date.now());
-    if (status === 'received') {
-      setStatus('dispatched');
+    if (status === 'pending_decision') {
+      setStatus('scheduled');
     }
     if (res.mode === 'kakao') {
       onNotify('카카오톡 공유창을 열었습니다 (클립보드 복사 완료).');
@@ -210,7 +254,7 @@ export const OrderFormModal: React.FC<Props> = ({
   };
 
   const myExpectedProfit =
-    status === 'cancelled'
+    status === 'cancelled' || dispatchType === 'undecided'
       ? 0
       : dispatchType === 'direct'
         ? Math.max(0, workAmount - expenseAmount)
@@ -230,6 +274,7 @@ export const OrderFormModal: React.FC<Props> = ({
       createdAt,
       updatedAt: now,
       callTimestamp: existing?.callTimestamp ?? prefill?.callTimestamp,
+      scheduledAt,
       sourceCallId: existing?.sourceCallId ?? prefill?.sourceCallId,
       sourceSmsId: existing?.sourceSmsId ?? prefill?.sourceSmsId,
       customerPhone: formattedPhone,
@@ -253,9 +298,10 @@ export const OrderFormModal: React.FC<Props> = ({
       commissionRate: dispatchType === 'kakao' && commissionMode === 'percent' ? commissionRate : 0,
       commissionAmount: dispatchType === 'kakao' ? Math.max(0, Math.round(commissionAmount || 0)) : 0,
       paymentMethod,
+      receiptType,
+      receiptIssued: receiptType === 'none' ? false : receiptIssued,
       settlementStatus,
-      settledAt:
-        settlementStatus === 'paid' ? (existing?.settledAt ?? now) : undefined,
+      settledAt: settlementStatus === 'paid' ? (existing?.settledAt ?? now) : undefined,
       memo: memo.trim(),
     };
 
@@ -264,15 +310,15 @@ export const OrderFormModal: React.FC<Props> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-[1px]">
-      <div className="flex max-h-[94vh] w-full max-w-lg flex-col rounded-t-3xl sm:rounded-3xl bg-white shadow-2xl overflow-hidden">
+      <div className="flex max-h-[94vh] w-full max-w-xl flex-col rounded-t-3xl sm:rounded-3xl bg-white shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4 bg-white">
           <div>
             <h2 className="text-lg font-bold text-slate-900">
-              {existing ? '접수 기록 수정' : '신규 접수 등록'}
+              {existing ? '오더 기록 수정' : '문자 오더 등록'}
             </h2>
             <p className="text-xs text-slate-500">
-              전화·문자 내용 기록 및 직접 출동 / 카톡 배정 관리
+              현장 주소·방문 일정 확인 및 직접 출동 / 카톡 배차 결정
             </p>
           </div>
           <div className="flex items-center gap-1">
@@ -280,7 +326,7 @@ export const OrderFormModal: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (window.confirm('이 접수 기록을 삭제할까요?')) {
+                  if (window.confirm('이 오더 기록을 삭제할까요?')) {
                     onDelete(existing.id);
                   }
                 }}
@@ -302,6 +348,16 @@ export const OrderFormModal: React.FC<Props> = ({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+          {/* Raw SMS Preview if present */}
+          {rawSmsBody && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+              <p className="text-[11px] font-bold text-slate-500 mb-1">원본 수신 문자</p>
+              <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
+                {rawSmsBody}
+              </p>
+            </div>
+          )}
+
           {/* Quick SMS Paste Helper */}
           <div className="rounded-2xl border border-indigo-100 bg-indigo-50/60 p-3">
             <button
@@ -311,7 +367,7 @@ export const OrderFormModal: React.FC<Props> = ({
             >
               <span className="flex items-center gap-1.5">
                 <ClipboardPaste className="h-4 w-4" />
-                문자 내용 붙여넣기로 주소 자동 추출
+                문자 붙여넣기로 주소 자동 추출
               </span>
               <span>{showSmsPaste ? '접기' : '열기'}</span>
             </button>
@@ -321,7 +377,7 @@ export const OrderFormModal: React.FC<Props> = ({
                   value={pasteInput}
                   onChange={(e) => setPasteInput(e.target.value)}
                   rows={3}
-                  placeholder="예) 서울시 강남구 역삼동 123-4 302호 현관비번 #1234* 싱크대 막힘"
+                  placeholder="예) 송파구 신천동 1차 장미아파트 8동 908호"
                   className="w-full rounded-xl border border-indigo-200 bg-white p-2.5 text-sm focus:border-indigo-500 focus:outline-none"
                 />
                 <button
@@ -339,12 +395,12 @@ export const OrderFormModal: React.FC<Props> = ({
           {/* 1. Customer & Location */}
           <section className="space-y-3">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              1. 고객 및 현장 정보
+              1. 고객 · 현장 주소
             </h3>
             <div className="grid grid-cols-5 gap-2.5">
               <div className="col-span-3">
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  고객 연락처
+                  고객/거래처 연락처
                 </label>
                 <input
                   type="tel"
@@ -357,7 +413,7 @@ export const OrderFormModal: React.FC<Props> = ({
               </div>
               <div className="col-span-2">
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  고객명/상호
+                  고객명/거래처
                 </label>
                 <input
                   type="text"
@@ -371,14 +427,14 @@ export const OrderFormModal: React.FC<Props> = ({
 
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">
-                현장 주소 (문자 수신 주소)
+                현장 주소 *
               </label>
               <input
                 type="text"
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
                 placeholder="시/구/동 도로명 및 동·호수 입력"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-medium focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm font-bold text-slate-900 focus:border-blue-500 focus:outline-none"
               />
             </div>
 
@@ -397,48 +453,133 @@ export const OrderFormModal: React.FC<Props> = ({
               </div>
               <div className="col-span-3">
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
-                  증상 / 요청 내용
+                  증상 / 작업 내용
                 </label>
                 <input
                   type="text"
                   value={symptom}
                   onChange={(e) => setSymptom(e.target.value)}
-                  placeholder="싱크대 역류, 변기 막힘 등"
+                  placeholder="아래 버튼 선택 또는 직접 입력"
                   className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm focus:border-blue-500 focus:outline-none"
                 />
               </div>
             </div>
+
+            {/* Quick Symptom Preset Pills */}
+            <div className="flex flex-wrap gap-1.5">
+              {SYMPTOM_PRESETS.map((preset) => {
+                const selected = symptom.includes(preset);
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => handleToggleSymptomPreset(preset)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                      selected
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-100 text-slate-600 active:bg-slate-200'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
           </section>
 
-          {/* 2. Dispatch Type: Direct vs Kakao */}
+          {/* 2. Scheduled Visit Date/Time */}
+          <section className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <CalendarClock className="h-4 w-4 text-blue-600" />
+                2. 방문 약속 일시
+              </h3>
+              {scheduledAt && (
+                <button
+                  type="button"
+                  onClick={() => setScheduledAt(undefined)}
+                  className="text-[11px] font-semibold text-slate-400 underline"
+                >
+                  일정 지우기
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { label: '오늘 오후 2시', ts: makePresetSchedule(0, 14) },
+                { label: '오늘 오후 5시', ts: makePresetSchedule(0, 17) },
+                { label: '내일 오전 10시', ts: makePresetSchedule(1, 10) },
+                { label: '내일 오후 3시', ts: makePresetSchedule(1, 15) },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setScheduledAt(preset.ts)}
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-700 active:bg-slate-100"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <input
+              type="datetime-local"
+              value={toDatetimeLocalValue(scheduledAt)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setScheduledAt(v ? new Date(v).getTime() : undefined);
+              }}
+              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800 focus:border-blue-500 focus:outline-none"
+            />
+            {scheduledAt && (
+              <p className="text-[11px] font-bold text-blue-700">
+                선택된 약속: {formatScheduleLabel(scheduledAt)}
+              </p>
+            )}
+          </section>
+
+          {/* 3. Dispatch Decision: Undecided vs Direct vs Kakao */}
           <section className="space-y-3">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              2. 출동 / 배정 구분
+              3. 출동 / 배차 결정
             </h3>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
-                onClick={() => setDispatchType('direct')}
-                className={`flex items-center justify-center gap-2 rounded-2xl border-2 py-3 text-sm font-bold transition ${
+                onClick={() => handleSelectDispatchType('undecided')}
+                className={`flex flex-col items-center justify-center gap-1 rounded-2xl border-2 py-2.5 text-xs font-bold transition ${
+                  dispatchType === 'undecided'
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-200 bg-white text-slate-500'
+                }`}
+              >
+                <Clock className="h-4 w-4" />
+                결정 대기
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectDispatchType('direct')}
+                className={`flex flex-col items-center justify-center gap-1 rounded-2xl border-2 py-2.5 text-xs font-bold transition ${
                   dispatchType === 'direct'
                     ? 'border-blue-600 bg-blue-50 text-blue-700'
                     : 'border-slate-200 bg-white text-slate-500'
                 }`}
               >
                 <Wrench className="h-4 w-4" />
-                직접 출동 (내가 감)
+                직접 출동
               </button>
               <button
                 type="button"
-                onClick={() => setDispatchType('kakao')}
-                className={`flex items-center justify-center gap-2 rounded-2xl border-2 py-3 text-sm font-bold transition ${
+                onClick={() => handleSelectDispatchType('kakao')}
+                className={`flex flex-col items-center justify-center gap-1 rounded-2xl border-2 py-2.5 text-xs font-bold transition ${
                   dispatchType === 'kakao'
                     ? 'border-amber-500 bg-amber-50 text-amber-800'
                     : 'border-slate-200 bg-white text-slate-500'
                 }`}
               >
                 <MessageCircle className="h-4 w-4" />
-                카톡 오더 전달
+                카톡 배차
               </button>
             </div>
 
@@ -447,7 +588,7 @@ export const OrderFormModal: React.FC<Props> = ({
                 <div>
                   <label className="mb-1.5 flex items-center gap-1 text-xs font-bold text-amber-900">
                     <UserCheck className="h-3.5 w-3.5" />
-                    배정할 기사님 선택
+                    배차할 기사님 선택
                   </label>
                   {activeTechs.length === 0 ? (
                     <p className="text-xs text-amber-800/80">
@@ -484,11 +625,10 @@ export const OrderFormModal: React.FC<Props> = ({
                   )}
                 </div>
 
-                {/* KakaoTalk Dispatch Message Preview & Actions */}
                 <div className="rounded-xl bg-white p-3 border border-amber-200/80">
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-[11px] font-bold text-slate-500">
-                      카톡 전송용 오더 양식 미리보기
+                      카톡 전송용 오더 양식
                     </span>
                     {dispatchedAt && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
@@ -522,10 +662,10 @@ export const OrderFormModal: React.FC<Props> = ({
             )}
           </section>
 
-          {/* 3. Status */}
+          {/* 4. Status */}
           <section className="space-y-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              3. 진행 상태
+              4. 진행 상태
             </h3>
             <div className="grid grid-cols-5 gap-1.5">
               {(Object.keys(ORDER_STATUS_LABELS) as OrderStatus[]).map((st) => (
@@ -533,7 +673,7 @@ export const OrderFormModal: React.FC<Props> = ({
                   key={st}
                   type="button"
                   onClick={() => setStatus(st)}
-                  className={`rounded-xl py-2 text-xs font-bold transition ${
+                  className={`rounded-xl py-2 text-[11px] font-bold transition ${
                     status === st
                       ? st === 'cancelled'
                         ? 'bg-rose-600 text-white'
@@ -549,11 +689,11 @@ export const OrderFormModal: React.FC<Props> = ({
             </div>
           </section>
 
-          {/* 4. Finance & Settlement */}
+          {/* 5. Finance, Receipt & Settlement */}
           <section className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                4. 금액 및 정산
+                5. 금액 · 증빙 · 정산
               </h3>
               <span className="text-xs font-bold text-blue-700">
                 내 예상 수익: {formatKRW(myExpectedProfit)}
@@ -594,7 +734,7 @@ export const OrderFormModal: React.FC<Props> = ({
               </div>
             </div>
 
-            {dispatchType === 'direct' ? (
+            {dispatchType === 'direct' && (
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">
                   재료비 / 경비 (선택)
@@ -610,7 +750,9 @@ export const OrderFormModal: React.FC<Props> = ({
                   className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium focus:border-blue-500 focus:outline-none"
                 />
               </div>
-            ) : (
+            )}
+
+            {dispatchType === 'kakao' && (
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="mb-1 block text-xs font-semibold text-slate-700">
@@ -736,9 +878,46 @@ export const OrderFormModal: React.FC<Props> = ({
                 </div>
               </div>
             </div>
+
+            {/* Receipt / Tax Invoice Tracking */}
+            <div className="grid grid-cols-5 gap-2 items-end">
+              <div className="col-span-3">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  증빙 구분 (세금계산서/현금영수증)
+                </label>
+                <select
+                  value={receiptType}
+                  onChange={(e) => {
+                    const next = e.target.value as ReceiptType;
+                    setReceiptType(next);
+                    if (next === 'none') setReceiptIssued(false);
+                  }}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-medium focus:border-blue-500 focus:outline-none"
+                >
+                  {(Object.keys(RECEIPT_TYPE_LABELS) as ReceiptType[]).map((rt) => (
+                    <option key={rt} value={rt}>
+                      {RECEIPT_TYPE_LABELS[rt]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="col-span-2">
+                {receiptType !== 'none' && (
+                  <label className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2 text-xs font-bold text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={receiptIssued}
+                      onChange={(e) => setReceiptIssued(e.target.checked)}
+                      className="h-4 w-4 rounded accent-emerald-600"
+                    />
+                    발행 완료
+                  </label>
+                )}
+              </div>
+            </div>
           </section>
 
-          {/* 5. Memo */}
+          {/* 6. Memo */}
           <section>
             <label className="mb-1 block text-xs font-semibold text-slate-700">
               현장 / 정산 메모
@@ -747,7 +926,7 @@ export const OrderFormModal: React.FC<Props> = ({
               value={memo}
               onChange={(e) => setMemo(e.target.value)}
               rows={2}
-              placeholder="작업 특이사항, 주차 안내, 정산 약속 등"
+              placeholder="작업 특이사항, 견적 안내, 정산 약속 등"
               className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             />
           </section>
@@ -760,7 +939,7 @@ export const OrderFormModal: React.FC<Props> = ({
             onClick={handleSubmit}
             className="w-full rounded-2xl bg-slate-900 py-3.5 text-sm font-bold text-white shadow-lg shadow-slate-900/20 active:scale-[0.99] transition"
           >
-            {existing ? '수정 내용 저장' : '접수 기록 저장'}
+            {existing ? '수정 내용 저장' : '오더 저장하기'}
           </button>
         </div>
       </div>

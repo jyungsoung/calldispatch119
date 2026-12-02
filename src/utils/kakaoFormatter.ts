@@ -10,13 +10,42 @@ export function formatShortDateTime(ts: number): string {
   return `${mm}/${dd} ${hh}:${mi}`;
 }
 
+export function formatScheduleLabel(ts?: number): string {
+  if (!ts) return '';
+  const target = new Date(ts);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfTarget = new Date(
+    target.getFullYear(),
+    target.getMonth(),
+    target.getDate(),
+  ).getTime();
+  const diffDays = Math.round((startOfTarget - startOfToday) / (24 * 60 * 60 * 1000));
+
+  const hh = String(target.getHours()).padStart(2, '0');
+  const mi = String(target.getMinutes()).padStart(2, '0');
+  const timeStr = `${hh}:${mi}`;
+
+  if (diffDays === 0) return `오늘 ${timeStr}`;
+  if (diffDays === 1) return `내일 ${timeStr}`;
+  if (diffDays === 2) return `모레 ${timeStr}`;
+  return formatShortDateTime(ts);
+}
+
 /**
  * Generates a clean KakaoTalk-ready dispatch message for a technician.
  */
 export function buildKakaoDispatchMessage(
   order: Pick<
     OrderRecord,
-    'customerPhone' | 'customerName' | 'address' | 'doorCode' | 'symptom' | 'createdAt' | 'memo'
+    | 'customerPhone'
+    | 'customerName'
+    | 'address'
+    | 'doorCode'
+    | 'symptom'
+    | 'scheduledAt'
+    | 'createdAt'
+    | 'memo'
   >,
   settings: DispatchTemplateSettings,
   technicianName?: string,
@@ -40,6 +69,10 @@ export function buildKakaoDispatchMessage(
 
   if (settings.includeDoorCode && order.doorCode) {
     lines.push(`■ 현관비번: ${order.doorCode}`);
+  }
+
+  if (settings.includeScheduledTime && order.scheduledAt) {
+    lines.push(`■ 방문예정: ${formatScheduleLabel(order.scheduledAt)}`);
   }
 
   if (order.symptom) {

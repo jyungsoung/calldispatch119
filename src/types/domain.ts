@@ -1,19 +1,23 @@
-export type DispatchType = 'direct' | 'kakao';
+export type DispatchType = 'undecided' | 'direct' | 'kakao';
 
 export type OrderStatus =
-  | 'received'
-  | 'dispatched'
+  | 'pending_decision'
+  | 'scheduled'
   | 'in_progress'
   | 'completed'
   | 'cancelled';
 
 export type PaymentMethod = 'transfer' | 'cash' | 'card' | 'unassigned';
 
+export type ReceiptType = 'none' | 'cash_receipt' | 'tax_invoice';
+
 export type SettlementStatus = 'unpaid' | 'paid';
 
 export type CommissionMode = 'percent' | 'fixed';
 
 export type CallType = 'incoming' | 'outgoing' | 'missed' | 'rejected';
+
+export type SmsSource = 'sms' | 'mms' | 'rcs_db' | 'rcs_notif';
 
 export interface Technician {
   id: string;
@@ -37,8 +41,6 @@ export interface CallLogEntry {
   durationSeconds: number;
 }
 
-export type SmsSource = 'sms' | 'mms' | 'rcs_db' | 'rcs_notif' | 'kakao_notif';
-
 export interface SmsEntry {
   id: string;
   phoneNumber: string;
@@ -57,19 +59,15 @@ export interface ParsedSmsInfo {
   hasAddressConfidence: boolean;
 }
 
-export interface MatchedCallSms {
-  call: CallLogEntry;
-  callCount: number;
-  matchedSms?: SmsEntry;
-  matchReason?: 'same_phone' | 'same_contact_name';
-  parsedSms?: ParsedSmsInfo;
-  existingOrderCount: number;
-  alreadyLinkedOrderId?: string;
-}
-
-export interface StandaloneAddressSms {
+export interface EnrichedSmsItem {
   sms: SmsEntry;
   parsed: ParsedSmsInfo;
+  isNoise: boolean;
+  relatedCall?: CallLogEntry;
+  resolvedPhone: string;
+  resolvedNormalizedPhone: string;
+  resolvedName: string;
+  existingOrderCount: number;
   alreadyLinkedOrderId?: string;
 }
 
@@ -78,6 +76,7 @@ export interface OrderRecord {
   createdAt: number;
   updatedAt: number;
   callTimestamp?: number;
+  scheduledAt?: number;
   sourceCallId?: string;
   sourceSmsId?: string;
   customerPhone: string;
@@ -98,6 +97,8 @@ export interface OrderRecord {
   commissionRate: number;
   commissionAmount: number;
   paymentMethod: PaymentMethod;
+  receiptType: ReceiptType;
+  receiptIssued: boolean;
   settlementStatus: SettlementStatus;
   settledAt?: number;
   memo: string;
@@ -108,6 +109,7 @@ export interface DispatchTemplateSettings {
   footer: string;
   includePhone: boolean;
   includeDoorCode: boolean;
+  includeScheduledTime: boolean;
   includeReceivedTime: boolean;
   includeMemo: boolean;
 }
@@ -120,17 +122,29 @@ export interface AppDataBackup {
   settings: DispatchTemplateSettings;
 }
 
+export const SYMPTOM_PRESETS: string[] = [
+  '싱크대 막힘',
+  '변기 막힘',
+  '하수구 역류',
+  '누수/방수',
+  '고압세척',
+  '내시경 점검',
+  '세면대/욕실',
+  '악취/트랩',
+];
+
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
-  received: '접수',
-  dispatched: '배정완료',
+  pending_decision: '결정 대기',
+  scheduled: '방문 예정',
   in_progress: '진행중',
   completed: '완료',
   cancelled: '취소',
 };
 
 export const DISPATCH_TYPE_LABELS: Record<DispatchType, string> = {
+  undecided: '결정 대기',
   direct: '직접 출동',
-  kakao: '카톡 오더',
+  kakao: '카톡 배차',
 };
 
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
@@ -138,6 +152,12 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   cash: '현금',
   card: '카드',
   unassigned: '미정',
+};
+
+export const RECEIPT_TYPE_LABELS: Record<ReceiptType, string> = {
+  none: '미발행',
+  cash_receipt: '현금영수증',
+  tax_invoice: '세금계산서',
 };
 
 export const SETTLEMENT_STATUS_LABELS: Record<SettlementStatus, string> = {
@@ -150,6 +170,7 @@ export const DEFAULT_TEMPLATE_SETTINGS: DispatchTemplateSettings = {
   footer: '※ 출발/도착 전 고객님께 연락 부탁드립니다.',
   includePhone: true,
   includeDoorCode: true,
-  includeReceivedTime: true,
+  includeScheduledTime: true,
+  includeReceivedTime: false,
   includeMemo: true,
 };

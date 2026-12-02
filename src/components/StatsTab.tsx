@@ -110,16 +110,26 @@ export const StatsTab: React.FC<Props> = ({ orders, technicians }) => {
           <p className="text-[11px] text-slate-600">{summary.kakaoCount}건 전달</p>
         </div>
 
-        <div className="col-span-2 flex items-center justify-between rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3">
-          <div className="flex items-center gap-2 text-xs font-bold text-rose-700">
-            <AlertCircle className="h-4 w-4" />
-            이달 미정산 (미수금)
+        <div className="col-span-2 grid grid-cols-2 gap-2">
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 px-3.5 py-3">
+            <div className="flex items-center gap-1 text-[11px] font-bold text-rose-700">
+              <AlertCircle className="h-3.5 w-3.5" />
+              고객 미수금 (직접)
+            </div>
+            <p className="mt-1 text-base font-extrabold text-rose-700">
+              {formatKRW(summary.customerUnpaidAmount)}
+            </p>
+            <p className="text-[11px] text-rose-600">{summary.customerUnpaidCount}건 미입금</p>
           </div>
-          <div className="text-right">
-            <span className="text-sm font-extrabold text-rose-700">
-              {formatKRW(summary.unpaidAmount)}
-            </span>
-            <span className="ml-1.5 text-[11px] text-rose-600">({summary.unpaidCount}건)</span>
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-3">
+            <div className="flex items-center gap-1 text-[11px] font-bold text-amber-800">
+              <AlertCircle className="h-3.5 w-3.5" />
+              기사 미정산 수수료
+            </div>
+            <p className="mt-1 text-base font-extrabold text-amber-900">
+              {formatKRW(summary.techUnpaidAmount)}
+            </p>
+            <p className="text-[11px] text-amber-700">{summary.techUnpaidCount}건 미정산</p>
           </div>
         </div>
       </div>

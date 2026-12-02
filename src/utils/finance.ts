@@ -18,7 +18,7 @@ export function calculateCommission(
 
 /**
  * Net revenue to the business owner for an order:
- * - Cancelled: 0
+ * - Cancelled or undecided: 0 (until decided/worked)
  * - Direct dispatch: workAmount - expenseAmount
  * - Kakao dispatch: commissionAmount (referral/order fee)
  */
@@ -27,7 +27,10 @@ export function getMyNetRevenue(order: OrderRecord): number {
   if (order.dispatchType === 'direct') {
     return Math.max(0, (order.workAmount || 0) - (order.expenseAmount || 0));
   }
-  return Math.max(0, order.commissionAmount || 0);
+  if (order.dispatchType === 'kakao') {
+    return Math.max(0, order.commissionAmount || 0);
+  }
+  return 0;
 }
 
 /**
@@ -40,12 +43,16 @@ export function getReceivableAmount(order: OrderRecord): number {
   if (order.dispatchType === 'direct') {
     return Math.max(0, order.workAmount || 0);
   }
-  return Math.max(0, order.commissionAmount || 0);
+  if (order.dispatchType === 'kakao') {
+    return Math.max(0, order.commissionAmount || 0);
+  }
+  return 0;
 }
 
 export interface PeriodSummary {
   totalOrders: number;
   activeOrders: number;
+  pendingDecisionOrders: number;
   completedOrders: number;
   cancelledOrders: number;
   directCount: number;
@@ -54,12 +61,18 @@ export interface PeriodSummary {
   kakaoCommissionRevenue: number;
   totalMyRevenue: number;
   totalWorkVolume: number;
+  customerUnpaidAmount: number;
+  customerUnpaidCount: number;
+  techUnpaidAmount: number;
+  techUnpaidCount: number;
   unpaidAmount: number;
   unpaidCount: number;
+  unissuedReceiptCount: number;
 }
 
 export function summarizeOrders(orders: OrderRecord[]): PeriodSummary {
   let activeOrders = 0;
+  let pendingDecisionOrders = 0;
   let completedOrders = 0;
   let cancelledOrders = 0;
   let directCount = 0;
@@ -67,8 +80,11 @@ export function summarizeOrders(orders: OrderRecord[]): PeriodSummary {
   let directRevenue = 0;
   let kakaoCommissionRevenue = 0;
   let totalWorkVolume = 0;
-  let unpaidAmount = 0;
-  let unpaidCount = 0;
+  let customerUnpaidAmount = 0;
+  let customerUnpaidCount = 0;
+  let techUnpaidAmount = 0;
+  let techUnpaidCount = 0;
+  let unissuedReceiptCount = 0;
 
   for (const order of orders) {
     if (order.status === 'cancelled') {
@@ -77,6 +93,9 @@ export function summarizeOrders(orders: OrderRecord[]): PeriodSummary {
     }
 
     activeOrders++;
+    if (order.status === 'pending_decision' || order.dispatchType === 'undecided') {
+      pendingDecisionOrders++;
+    }
     if (order.status === 'completed') completedOrders++;
 
     totalWorkVolume += order.workAmount || 0;
@@ -84,21 +103,31 @@ export function summarizeOrders(orders: OrderRecord[]): PeriodSummary {
     if (order.dispatchType === 'direct') {
       directCount++;
       directRevenue += getMyNetRevenue(order);
-    } else {
+    } else if (order.dispatchType === 'kakao') {
       kakaoCount++;
       kakaoCommissionRevenue += getMyNetRevenue(order);
     }
 
     const receivable = getReceivableAmount(order);
     if (receivable > 0) {
-      unpaidAmount += receivable;
-      unpaidCount++;
+      if (order.dispatchType === 'direct') {
+        customerUnpaidAmount += receivable;
+        customerUnpaidCount++;
+      } else if (order.dispatchType === 'kakao') {
+        techUnpaidAmount += receivable;
+        techUnpaidCount++;
+      }
+    }
+
+    if (order.receiptType !== 'none' && !order.receiptIssued) {
+      unissuedReceiptCount++;
     }
   }
 
   return {
     totalOrders: orders.length,
     activeOrders,
+    pendingDecisionOrders,
     completedOrders,
     cancelledOrders,
     directCount,
@@ -107,14 +136,19 @@ export function summarizeOrders(orders: OrderRecord[]): PeriodSummary {
     kakaoCommissionRevenue,
     totalMyRevenue: directRevenue + kakaoCommissionRevenue,
     totalWorkVolume,
-    unpaidAmount,
-    unpaidCount,
+    customerUnpaidAmount,
+    customerUnpaidCount,
+    techUnpaidAmount,
+    techUnpaidCount,
+    unpaidAmount: customerUnpaidAmount + techUnpaidAmount,
+    unpaidCount: customerUnpaidCount + techUnpaidCount,
+    unissuedReceiptCount,
   };
 }
 
 export interface DailyStat {
   dateKey: string; // YYYY-MM-DD
-  dayLabel: string; // MM/DD
+  dayLabel: string; // N일
   orderCount: number;
   directRevenue: number;
   kakaoRevenue: number;
@@ -165,7 +199,7 @@ export function buildDailyStatsForMonth(orders: OrderRecord[], monthKey: string)
     const rev = getMyNetRevenue(order);
     if (order.dispatchType === 'direct') {
       stat.directRevenue += rev;
-    } else {
+    } else if (order.dispatchType === 'kakao') {
       stat.kakaoRevenue += rev;
     }
     stat.totalRevenue += rev;

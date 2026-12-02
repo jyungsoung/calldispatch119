@@ -111,6 +111,16 @@ public class MessageNotificationListener extends NotificationListenerService {
         );
         if (!inserted) return;
 
+        // Post app notification if this incoming message contains a Korean address
+        AddressNotificationHelper.maybeNotifyAddressMessage(
+            getApplicationContext(),
+            id,
+            sender,
+            body,
+            timestamp,
+            source
+        );
+
         Intent broadcast = new Intent(ACTION_CAPTURED_MESSAGE);
         broadcast.setPackage(getPackageName());
         broadcast.putExtra("id", id);
