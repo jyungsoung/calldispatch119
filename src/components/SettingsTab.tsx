@@ -252,7 +252,7 @@ export const SettingsTab: React.FC<Props> = ({
             </span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-600">채팅+(RCS)·카톡 알림 수집</span>
+            <span className="text-slate-600">채팅+(RCS) 문자 알림 수집</span>
             <span
               className={`font-bold ${
                 permissions.notificationAccess ? 'text-emerald-600' : 'text-amber-600'

@@ -732,13 +732,15 @@ public class CallSmsBridgePlugin extends Plugin {
             if (obj == null) continue;
             long ts = obj.optLong("timestamp", 0L);
             if (ts < cutoffMs) continue;
+            String src = obj.optString("source", "rcs_notif");
+            if ("kakao_notif".equals(src)) continue;
 
             CollectedMessage msg = new CollectedMessage();
             msg.id = obj.optString("id", "notif_" + i);
             msg.phoneNumber = obj.optString("phoneNumber", "");
             msg.body = obj.optString("body", "");
             msg.timestamp = ts;
-            msg.source = obj.optString("source", "rcs_notif");
+            msg.source = src;
             list.add(msg);
         }
         return list;

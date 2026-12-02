@@ -35,8 +35,7 @@ public class MessageNotificationListener extends NotificationListenerService {
         "com.lge.message",
         "com.skt.prod.dialer",
         "com.kt.olleh.istore.message",
-        "com.lguplus.message",
-        "com.kakao.talk"
+        "com.lguplus.message"
     ));
 
     @Override
@@ -58,7 +57,7 @@ public class MessageNotificationListener extends NotificationListenerService {
 
         Bundle extras = notification.extras;
         String defaultSender = charSeqToString(extras.getCharSequence(Notification.EXTRA_TITLE));
-        String source = "com.kakao.talk".equals(pkg) ? "kakao_notif" : "rcs_notif";
+        String source = "rcs_notif";
         long postTime = sbn.getPostTime() > 0 ? sbn.getPostTime() : System.currentTimeMillis();
 
         // 1. Try MessagingStyle EXTRA_MESSAGES (used by Samsung Messages 채팅+ & Google Messages)

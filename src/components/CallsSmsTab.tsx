@@ -183,11 +183,11 @@ export const CallsSmsTab: React.FC<Props> = ({
             <BellRing className="mt-0.5 h-5 w-5 shrink-0 text-violet-700" />
             <div className="flex-1">
               <p className="text-xs font-extrabold text-violet-950">
-                삼성 채팅+(RCS) · 카톡 주소 문자도 자동 수집하기
+                삼성 채팅+(RCS) 문자도 자동 수집하기
               </p>
               <p className="mt-1 text-[11px] leading-relaxed text-violet-900/80">
                 갤럭시 기본 문자앱의 <strong>채팅+(RCS)</strong> 문자는 일반 문자함에 저장되지
-                않아 알림 접근을 켜면 실시간으로 주소가 자동 수집됩니다.
+                않아 알림 접근을 켜면 문자앱 알림에서만 주소가 자동 수집됩니다. (카톡 알림 제외)
               </p>
               <button
                 type="button"
