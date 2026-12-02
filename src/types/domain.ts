@@ -43,6 +43,7 @@ export interface SmsEntry {
   id: string;
   phoneNumber: string;
   normalizedPhone: string;
+  senderName?: string;
   body: string;
   timestamp: number;
   source?: SmsSource;
@@ -58,10 +59,17 @@ export interface ParsedSmsInfo {
 
 export interface MatchedCallSms {
   call: CallLogEntry;
+  callCount: number;
   matchedSms?: SmsEntry;
-  matchReason?: 'same_phone' | 'nearby_address_sms';
+  matchReason?: 'same_phone' | 'same_contact_name';
   parsedSms?: ParsedSmsInfo;
   existingOrderCount: number;
+  alreadyLinkedOrderId?: string;
+}
+
+export interface StandaloneAddressSms {
+  sms: SmsEntry;
+  parsed: ParsedSmsInfo;
   alreadyLinkedOrderId?: string;
 }
 

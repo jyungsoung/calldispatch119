@@ -38,7 +38,11 @@ import {
   subscribeSharedText,
   SyncDiagnostics,
 } from './services/androidBridge';
-import { matchCallsWithSms, parseKoreanAddressSms } from './utils/addressParser';
+import {
+  findStandaloneAddressSms,
+  matchCallsWithSms,
+  parseKoreanAddressSms,
+} from './utils/addressParser';
 import { formatPhone, normalizePhone } from './utils/phone';
 import { OrdersTab } from './components/OrdersTab';
 import { CallsSmsTab } from './components/CallsSmsTab';
@@ -220,21 +224,33 @@ export const App: React.FC = () => {
 
   const handleBatchAutoImport = useCallback(() => {
     const existingSmsIds = new Set(orders.map((o) => o.sourceSmsId).filter(Boolean));
+    const existingAddressKeys = new Set(
+      orders.map((o) => `${o.normalizedPhone}|${o.address.trim()}`),
+    );
     const callsByPhone = new Map<string, CallLogEntry>();
+    const callsByName = new Map<string, CallLogEntry>();
     for (const c of calls) {
       if (c.normalizedPhone && !callsByPhone.has(c.normalizedPhone)) {
         callsByPhone.set(c.normalizedPhone, c);
+      }
+      if (c.contactName && !callsByName.has(c.contactName.trim())) {
+        callsByName.set(c.contactName.trim(), c);
       }
     }
 
     const newlyCreated: OrderRecord[] = [];
     for (const sms of smsList) {
       if (existingSmsIds.has(sms.id)) continue;
-      const matchedCall = sms.normalizedPhone ? callsByPhone.get(sms.normalizedPhone) : undefined;
+      const matchedCall =
+        (sms.normalizedPhone ? callsByPhone.get(sms.normalizedPhone) : undefined) ??
+        (sms.senderName ? callsByName.get(sms.senderName.trim()) : undefined);
       const order = buildOrderFromSms(sms, matchedCall);
       if (order) {
+        const addrKey = `${order.normalizedPhone}|${order.address.trim()}`;
+        if (existingAddressKeys.has(addrKey)) continue;
         newlyCreated.push(order);
         existingSmsIds.add(sms.id);
+        existingAddressKeys.add(addrKey);
       }
     }
 
@@ -321,11 +337,16 @@ export const App: React.FC = () => {
     };
   }, [refreshCallsAndSms, checkClipboardForAddress, notify]);
 
-  // Count of recent calls with a matched address SMS that haven't been registered yet
+  // Count of unregistered real address items (matched calls with address + standalone address SMS)
   const pendingMatchedCount = useMemo(() => {
     const matched = matchCallsWithSms(calls, smsList, orders);
-    return matched.filter((m) => !m.alreadyLinkedOrderId && m.parsedSms?.hasAddressConfidence)
-      .length;
+    const matchedUnregistered = matched.filter(
+      (m) => !m.alreadyLinkedOrderId && m.parsedSms?.hasAddressConfidence,
+    ).length;
+    const standaloneUnregistered = findStandaloneAddressSms(smsList, matched, orders).filter(
+      (s) => !s.alreadyLinkedOrderId,
+    ).length;
+    return matchedUnregistered + standaloneUnregistered;
   }, [calls, smsList, orders]);
 
   const handleSaveOrder = (record: OrderRecord) => {
@@ -412,7 +433,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-lg flex-col bg-slate-50">
+    <div className="mx-auto flex min-h-screen max-w-2xl flex-col bg-slate-50">
       {/* Top App Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/95 backdrop-blur-md px-4 py-3 safe-top">
         <div className="flex items-center justify-between">
@@ -583,7 +604,7 @@ export const App: React.FC = () => {
 
       {/* Bottom Tab Navigation */}
       <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md safe-bottom">
-        <div className="mx-auto grid max-w-lg grid-cols-5 px-1 pt-1.5 pb-1">
+        <div className="mx-auto grid max-w-2xl grid-cols-5 px-1 pt-1.5 pb-1">
           {(
             [
               ['orders', '접수·오더', ClipboardList, 0],

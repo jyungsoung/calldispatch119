@@ -1,5 +1,13 @@
-import { CallLogEntry, MatchedCallSms, OrderRecord, ParsedSmsInfo, SmsEntry } from '../types/domain';
+import {
+  CallLogEntry,
+  MatchedCallSms,
+  OrderRecord,
+  ParsedSmsInfo,
+  SmsEntry,
+  StandaloneAddressSms,
+} from '../types/domain';
 import { extractPhoneFromText, normalizePhone } from './phone';
+import { toDateKey } from './finance';
 
 const PROVINCE_OR_CITY_PREFIX =
   /(?:서울(?:특별시|시)?|부산(?:광역시|시)?|대구(?:광역시|시)?|인천(?:광역시|시)?|광주(?:광역시|시)?|대전(?:광역시|시)?|울산(?:광역시|시)?|세종(?:특별자치시|시)?|경기(?:도)?|강원(?:특별자치도|도)?|충북|충청북도|충남|충청남도|전북|전북특별자치도|전라북도|전남|전라남도|경북|경상북도|경남|경상남도|제주(?:특별자치도|도)?)/;
@@ -51,23 +59,16 @@ function cleanLine(line: string): string {
 
 function isLikelyAddressLine(line: string): boolean {
   if (!line || line.length < 4) return false;
-  // Ignore obvious non-address spam/auth/bank messages
   if (/(?:인증번호|승인|결제|출금|입금|잔액|Web발신.*광고|\[광고\])/.test(line)) {
     return false;
   }
   if (PROVINCE_OR_CITY_PREFIX.test(line)) return true;
-  // Road name + number (with or without space, e.g. 테헤란로123 or 반포대로 22길 45)
   if (/[가-힣0-9]+(?:로|길|대로)\s*\d+/.test(line)) return true;
-  // Gu/Si/Gun + Dong/Eup/Myeon (e.g. 강남구 역삼동 현대빌라 302호, 분당구 정자동 파크뷰)
   if (/[가-힣]{1,6}(?:시|군|구)\s+[가-힣0-9]{1,8}(?:동|읍|면|리|가)/.test(line)) return true;
-  // Dong/Eup/Myeon + lot number (with or without space, e.g. 역삼동 724-12 or 역삼동724-12)
   if (/[가-힣]+(?:동|읍|면|리)\s*\d+(?:-\d+)?/.test(line)) return true;
-  // Dong + building/apt + dong/ho/floor (e.g. 정자동 파크뷰 601동 1203호)
   if (/[가-힣]+(?:동|읍|면|리)\s+[가-힣A-Za-z0-9\s-]{2,24}\d+\s*(?:동|호|층)/.test(line)) return true;
-  // Apartment/complex + dong/ho (e.g. 래미안 102동 1504호, 리센츠 205-1402)
   if (/[가-힣A-Za-z]{2,15}\s+\d{1,4}\s*동\s*\d{1,4}\s*호/.test(line)) return true;
   if (/[가-힣A-Za-z]{2,15}\s+\d{2,4}-\d{3,4}(?:\s|$|호)/.test(line)) return true;
-  // Building keyword + unit/floor
   if (
     /[가-힣]+(?:아파트|APT|빌라|오피스텔|타워|빌딩|맨션|주택|상가|단지|마을).*\d+\s*(?:동|호|층)/i.test(
       line,
@@ -93,7 +94,6 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
     };
   }
 
-  // Filter out common verification/payment/advertising SMS upfront
   if (
     /(?:인증번호|본인확인|승인금액|체크카드|신용카드|\[Web발신\].*인증|\[광고\]|무료수신거부)/.test(
       normalizedBody,
@@ -113,7 +113,6 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
     .map((l) => l.trim())
     .filter(Boolean);
 
-  // 1. Extract door code
   let doorCode = '';
   for (const pattern of DOOR_CODE_PATTERNS) {
     const m = normalizedBody.match(pattern);
@@ -123,10 +122,8 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
     }
   }
 
-  // 2. Extract phone in body (if customer sent another contact's phone)
   const phoneInBody = extractPhoneFromText(normalizedBody);
 
-  // 3. Extract address lines
   const addressParts: string[] = [];
   const otherLines: string[] = [];
 
@@ -148,7 +145,6 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
         .trim();
       addressParts.push(stripped);
 
-      // If next line is a short unit/floor detail like "102동 1504호" or "302호"
       const next = lines[i + 1];
       if (
         next &&
@@ -168,7 +164,6 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
   let address = addressParts.join(' ').replace(/\s{2,}/g, ' ').trim();
   let hasAddressConfidence = address.length >= 5;
 
-  // Fallback regex over full text if line-based matching didn't catch inline address
   if (!hasAddressConfidence) {
     const inlineMatch = normalizedBody.match(DISTRICT_OR_ROAD_PATTERN);
     if (inlineMatch && inlineMatch[0].trim().length >= 5) {
@@ -177,7 +172,6 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
     }
   }
 
-  // 4. Extract symptom / memo lines (excluding pure door-code or pure phone lines)
   const symptomCandidates = otherLines
     .map((line) =>
       line
@@ -211,15 +205,65 @@ export function parseKoreanAddressSms(rawBody: string): ParsedSmsInfo {
 }
 
 /**
- * Matches recent calls with SMS/LMS/RCS messages containing customer addresses.
- * Priority 1: Message from same phone number (or matching contact name) within [-24h, +72h] of the call.
- * Priority 2: Address-like message arriving within [0, +2h] after the call (e.g. sent from spouse's phone).
+ * Deduplicates/groups repeated calls from the same phone number on the same day,
+ * keeping the most recent call record and counting how many calls occurred.
+ */
+export function groupCallsByPhoneAndDay(
+  calls: CallLogEntry[],
+): { call: CallLogEntry; callCount: number }[] {
+  const sorted = [...calls].sort((a, b) => b.timestamp - a.timestamp);
+  const grouped: { call: CallLogEntry; callCount: number }[] = [];
+  const keyToIndex = new Map<string, number>();
+
+  for (const call of sorted) {
+    const phoneKey = call.normalizedPhone || call.phoneNumber || call.id;
+    const dayKey = toDateKey(call.timestamp);
+    const groupKey = `${phoneKey}|${dayKey}`;
+
+    const existingIdx = keyToIndex.get(groupKey);
+    if (existingIdx !== undefined) {
+      grouped[existingIdx].callCount += 1;
+      // Prefer keeping a non-empty contactName if the newest entry lacked it
+      if (!grouped[existingIdx].call.contactName && call.contactName) {
+        grouped[existingIdx].call = {
+          ...grouped[existingIdx].call,
+          contactName: call.contactName,
+        };
+      }
+      // Prefer keeping incoming duration if newest call was 0s callback
+      if (
+        grouped[existingIdx].call.durationSeconds === 0 &&
+        call.durationSeconds > 0 &&
+        call.callType === 'incoming'
+      ) {
+        grouped[existingIdx].call = {
+          ...grouped[existingIdx].call,
+          callType: 'incoming',
+          durationSeconds: call.durationSeconds,
+        };
+      }
+    } else {
+      keyToIndex.set(groupKey, grouped.length);
+      grouped.push({ call, callCount: 1 });
+    }
+  }
+
+  return grouped;
+}
+
+/**
+ * STRICT call-to-SMS matcher:
+ * - Groups repeated same-day calls per phone number.
+ * - Matches an SMS to a call ONLY when the sender has the EXACT same normalized phone number
+ *   or exact saved contact name (within [-24h, +72h]).
+ * - NEVER guesses/attaches an unrelated person's SMS to another caller!
  */
 export function matchCallsWithSms(
   calls: CallLogEntry[],
   smsList: SmsEntry[],
   existingOrders: OrderRecord[],
 ): MatchedCallSms[] {
+  const groupedCalls = groupCallsByPhoneAndDay(calls);
   const sortedSms = [...smsList].sort((a, b) => b.timestamp - a.timestamp);
   const parsedSmsCache = new Map<string, ParsedSmsInfo>();
 
@@ -249,63 +293,83 @@ export function matchCallsWithSms(
     }
   }
 
-  return calls.map((call) => {
-    const sameSenderMessages = sortedSms.filter((sms) => {
+  return groupedCalls.map(({ call, callCount }) => {
+    const sameSenderCandidates: { sms: SmsEntry; reason: 'same_phone' | 'same_contact_name' }[] =
+      [];
+
+    for (const sms of sortedSms) {
       const withinWindow =
         sms.timestamp >= call.timestamp - 24 * 60 * 60 * 1000 &&
         sms.timestamp <= call.timestamp + 72 * 60 * 60 * 1000;
-      if (!withinWindow) return false;
+      if (!withinWindow) continue;
 
-      if (call.normalizedPhone && sms.normalizedPhone === call.normalizedPhone) {
-        return true;
-      }
-      // For notification-captured messages where title is a saved contact name
       if (
-        call.contactName &&
-        sms.phoneNumber &&
-        sms.phoneNumber.trim() === call.contactName.trim()
+        call.normalizedPhone &&
+        call.normalizedPhone.length >= 7 &&
+        sms.normalizedPhone === call.normalizedPhone
       ) {
-        return true;
+        sameSenderCandidates.push({ sms, reason: 'same_phone' });
+        continue;
       }
-      return false;
-    });
 
-    let matchedSms: SmsEntry | undefined = sameSenderMessages.find(
-      (sms) => getParsed(sms).hasAddressConfidence,
-    );
-    let matchReason: 'same_phone' | 'nearby_address_sms' | undefined;
-
-    if (matchedSms) {
-      matchReason = 'same_phone';
-    } else if (sameSenderMessages.length > 0) {
-      matchedSms = sameSenderMessages[0];
-      matchReason = 'same_phone';
-    } else {
-      // Fallback: address SMS arrived within 2 hours after the call
-      const nearby = sortedSms.find(
-        (sms) =>
-          sms.timestamp >= call.timestamp &&
-          sms.timestamp <= call.timestamp + 2 * 60 * 60 * 1000 &&
-          getParsed(sms).hasAddressConfidence,
-      );
-      if (nearby) {
-        matchedSms = nearby;
-        matchReason = 'nearby_address_sms';
+      const smsName = (sms.senderName || '').trim();
+      const smsFallbackName =
+        sms.normalizedPhone.length < 7 ? sms.phoneNumber.trim() : '';
+      const contactName = (call.contactName || '').trim();
+      if (contactName && (smsName === contactName || smsFallbackName === contactName)) {
+        sameSenderCandidates.push({ sms, reason: 'same_contact_name' });
       }
     }
+
+    // Prefer a message from the same sender that contains a detected address
+    const bestAddressCandidate = sameSenderCandidates.find(
+      (c) => getParsed(c.sms).hasAddressConfidence,
+    );
+    const chosen = bestAddressCandidate ?? sameSenderCandidates[0];
 
     const existingList = ordersByPhone.get(call.normalizedPhone) ?? [];
     const linked =
       orderBySourceCallId.get(call.id) ??
-      (matchedSms ? orderBySourceSmsId.get(matchedSms.id) : undefined);
+      (chosen ? orderBySourceSmsId.get(chosen.sms.id) : undefined);
 
     return {
       call,
-      matchedSms,
-      matchReason,
-      parsedSms: matchedSms ? getParsed(matchedSms) : undefined,
+      callCount,
+      matchedSms: chosen?.sms,
+      matchReason: chosen?.reason,
+      parsedSms: chosen ? getParsed(chosen.sms) : undefined,
       existingOrderCount: existingList.length,
       alreadyLinkedOrderId: linked?.id,
     };
   });
+}
+
+/**
+ * Returns address-containing SMS messages that were NOT matched to any call in matchedCalls
+ * (e.g., customer texted without calling first, or texted from a different family member's phone).
+ */
+export function findStandaloneAddressSms(
+  smsList: SmsEntry[],
+  matchedCalls: MatchedCallSms[],
+  existingOrders: OrderRecord[],
+): StandaloneAddressSms[] {
+  const matchedSmsIds = new Set(
+    matchedCalls.map((m) => m.matchedSms?.id).filter(Boolean) as string[],
+  );
+  const orderBySmsId = new Map<string, OrderRecord>();
+  for (const order of existingOrders) {
+    if (order.sourceSmsId) {
+      orderBySmsId.set(order.sourceSmsId, order);
+    }
+  }
+
+  return [...smsList]
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .filter((sms) => !matchedSmsIds.has(sms.id))
+    .map((sms) => ({
+      sms,
+      parsed: parseKoreanAddressSms(sms.body),
+      alreadyLinkedOrderId: orderBySmsId.get(sms.id)?.id,
+    }))
+    .filter((item) => item.parsed.hasAddressConfidence);
 }

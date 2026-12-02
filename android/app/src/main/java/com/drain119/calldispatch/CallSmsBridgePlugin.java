@@ -564,10 +564,13 @@ public class CallSmsBridgePlugin extends Plugin {
 
     /**
      * Attempts to read past Samsung Messages 채팅+ (RCS) messages from content://im/chat.
-     * Safely inspects columns dynamically and catches SecurityException on locked One UI builds.
+     * Safely resolves sender phone via remote_uri OR content://im/participant (by chat_id),
+     * and skips outgoing messages (direction == 1).
      */
     private List<CollectedMessage> readSamsungRcsInbox(int limit, long cutoffMs) {
         List<CollectedMessage> list = new ArrayList<>();
+        Map<String, String> chatIdToPhone = readSamsungRcsParticipants();
+
         Uri rcsUri = Uri.parse("content://im/chat");
         try (Cursor cursor = getContext().getContentResolver().query(
             rcsUri,
@@ -579,19 +582,20 @@ public class CallSmsBridgePlugin extends Plugin {
             if (cursor == null) return list;
 
             int idIdx = findColumn(cursor, "_id");
+            int chatIdIdx = findColumn(cursor, "chat_id", "session_id", "thread_id");
             int bodyIdx = findColumn(cursor, "body", "text", "message");
             int addrIdx = findColumn(cursor, "remote_uri", "address", "sender", "participants");
             int dateIdx = findColumn(cursor, "date", "sent_timestamp", "inserted_timestamp", "timestamp");
-            int dirIdx = findColumn(cursor, "direction", "type");
+            int dirIdx = findColumn(cursor, "direction");
 
             if (bodyIdx < 0) return list;
 
             int count = 0;
             while (cursor.moveToNext() && count < limit) {
-                // Skip outgoing messages when direction column exists (0 = incoming on Samsung IM)
+                // On Samsung im/chat: direction 0 = incoming, 1 = outgoing
                 if (dirIdx >= 0) {
                     int dir = cursor.getInt(dirIdx);
-                    if (dir == 1) continue;
+                    if (dir != 0) continue;
                 }
 
                 String body = cursor.getString(bodyIdx);
@@ -603,6 +607,12 @@ public class CallSmsBridgePlugin extends Plugin {
 
                 String rawAddr = addrIdx >= 0 ? cursor.getString(addrIdx) : "";
                 String cleanAddr = cleanRcsUri(rawAddr);
+                if (cleanAddr.isEmpty() && chatIdIdx >= 0) {
+                    String chatId = cursor.getString(chatIdIdx);
+                    if (chatId != null && chatIdToPhone.containsKey(chatId)) {
+                        cleanAddr = chatIdToPhone.get(chatId);
+                    }
+                }
 
                 CollectedMessage msg = new CollectedMessage();
                 msg.id = "rcs_db_" + (idIdx >= 0 ? cursor.getString(idIdx) : count);
@@ -617,6 +627,41 @@ public class CallSmsBridgePlugin extends Plugin {
             // Samsung One UI may restrict content://im/chat on some firmware versions
         }
         return list;
+    }
+
+    private Map<String, String> readSamsungRcsParticipants() {
+        Map<String, String> map = new HashMap<>();
+        String[] uris = new String[] {
+            "content://im/participant",
+            "content://im/session"
+        };
+        for (String uriStr : uris) {
+            try (Cursor cursor = getContext().getContentResolver().query(
+                Uri.parse(uriStr),
+                null,
+                null,
+                null,
+                null
+            )) {
+                if (cursor == null) continue;
+                int chatIdIdx = findColumn(cursor, "chat_id", "_id", "session_id");
+                int uriIdx = findColumn(cursor, "uri", "remote_uri", "address", "participants");
+                if (chatIdIdx < 0 || uriIdx < 0) continue;
+
+                int count = 0;
+                while (cursor.moveToNext() && count < 500) {
+                    String cid = cursor.getString(chatIdIdx);
+                    String rawUri = cursor.getString(uriIdx);
+                    String phone = cleanRcsUri(rawUri);
+                    if (cid != null && !phone.isEmpty() && !map.containsKey(cid)) {
+                        map.put(cid, phone);
+                    }
+                    count++;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return map;
     }
 
     private int findColumn(Cursor cursor, String... names) {

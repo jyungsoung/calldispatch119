@@ -71,6 +71,10 @@ public class MessageNotificationListener extends NotificationListenerService {
                 if (msgText.isEmpty() || msgText.length() < 3) continue;
 
                 String msgSender = charSeqToString(msgBundle.getCharSequence("sender"));
+                // Skip user's own outgoing replies inside MessagingStyle history
+                if ("나".equals(msgSender) || "Me".equalsIgnoreCase(msgSender) || "You".equalsIgnoreCase(msgSender)) {
+                    continue;
+                }
                 if (msgSender.isEmpty()) msgSender = defaultSender;
                 long msgTime = msgBundle.getLong("time", postTime);
                 if (msgTime <= 0) msgTime = postTime;

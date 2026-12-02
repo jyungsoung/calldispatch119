@@ -33,6 +33,7 @@ interface RawNativeCall {
 interface RawNativeSms {
   id: string;
   phoneNumber: string;
+  senderName?: string;
   body: string;
   timestamp: number;
   source?: SmsSource;
@@ -276,6 +277,7 @@ export async function fetchRecentCallsAndSms(
       id: String(m.id),
       phoneNumber: formatPhone(m.phoneNumber) || m.phoneNumber || '',
       normalizedPhone: normalizePhone(m.phoneNumber),
+      senderName: m.senderName || undefined,
       body: m.body || '',
       timestamp: Number(m.timestamp),
       source: m.source ?? 'sms',

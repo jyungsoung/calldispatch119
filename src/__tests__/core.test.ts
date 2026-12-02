@@ -7,7 +7,12 @@ import {
   Technician,
 } from '../types/domain';
 import { extractPhoneFromText, formatPhone, normalizePhone } from '../utils/phone';
-import { matchCallsWithSms, parseKoreanAddressSms } from '../utils/addressParser';
+import {
+  findStandaloneAddressSms,
+  groupCallsByPhoneAndDay,
+  matchCallsWithSms,
+  parseKoreanAddressSms,
+} from '../utils/addressParser';
 import {
   buildDailyStatsForMonth,
   calculateCommission,
@@ -81,53 +86,119 @@ describe('Korean SMS address parser & call-SMS matcher', () => {
     ).toBe(false);
   });
 
-  it('matches calls with same-phone SMS and nearby address SMS', () => {
-    const baseTime = new Date('2026-12-02T10:00:00+09:00').getTime();
+  it('strictly matches only same phone or contact name, groups duplicate calls, and isolates standalone SMS', () => {
+    const t1602 = new Date('2026-12-02T16:02:00+09:00').getTime();
+    const t1603 = new Date('2026-12-02T16:03:00+09:00').getTime();
+    const t1700 = new Date('2026-12-02T17:00:00+09:00').getTime();
+    const t1738 = new Date('2026-12-02T17:38:00+09:00').getTime();
+    const t1751 = new Date('2026-12-02T17:51:00+09:00').getTime();
 
     const calls: CallLogEntry[] = [
       {
-        id: 'c1',
-        phoneNumber: '010-1111-2222',
-        normalizedPhone: '01011112222',
-        callType: 'incoming',
-        timestamp: baseTime,
-        durationSeconds: 60,
+        id: 'c_fam_1',
+        phoneNumber: '010-6661-7109',
+        normalizedPhone: '01066617109',
+        contactName: '제수씨제수씨',
+        callType: 'outgoing',
+        timestamp: t1602,
+        durationSeconds: 0,
       },
       {
-        id: 'c2',
-        phoneNumber: '010-3333-4444',
-        normalizedPhone: '01033334444',
+        id: 'c_fam_2',
+        phoneNumber: '010-6661-7109',
+        normalizedPhone: '01066617109',
+        contactName: '제수씨제수씨',
+        callType: 'outgoing',
+        timestamp: t1603,
+        durationSeconds: 0,
+      },
+      {
+        id: 'c_cust',
+        phoneNumber: '010-1111-2222',
+        normalizedPhone: '01011112222',
+        contactName: '태안고객',
         callType: 'incoming',
-        timestamp: baseTime + 60 * 60 * 1000,
-        durationSeconds: 45,
+        timestamp: t1700,
+        durationSeconds: 8,
       },
     ];
 
     const smsList: SmsEntry[] = [
       {
-        id: 's1',
+        id: 's_taean',
         phoneNumber: '010-1111-2222',
         normalizedPhone: '01011112222',
-        body: '서울시 송파구 잠실동 101-2 301호 싱크대 막힘',
-        timestamp: baseTime + 3 * 60 * 1000,
+        body: '태안군 태안읍 태안동 태안아파트 102동 301호',
+        timestamp: t1738,
+        source: 'rcs_notif',
       },
       {
-        id: 's2',
-        phoneNumber: '010-9999-8888', // Different phone (e.g. spouse) sent right after c2
+        id: 's_misa',
+        phoneNumber: '010-9999-8888', // Different phone that never called!
         normalizedPhone: '01099998888',
-        body: '경기도 성남시 분당구 정자동 178-1 204호 변기 막힘',
-        timestamp: baseTime + 65 * 60 * 1000,
+        body: '미사대로 550 1층 테스트중',
+        timestamp: t1751,
+        source: 'rcs_db',
+      },
+    ];
+
+    // 1. Same-day duplicate calls to 제수씨제수씨 are grouped into ONE item with callCount = 2
+    const grouped = groupCallsByPhoneAndDay(calls);
+    expect(grouped).toHaveLength(2);
+    const famGroup = grouped.find((g) => g.call.normalizedPhone === '01066617109');
+    expect(famGroup?.callCount).toBe(2);
+
+    // 2. Strict matching: 태안고객 matches 태안아파트, 제수씨제수씨 MUST NOT match 미사대로!
+    const matched = matchCallsWithSms(calls, smsList, []);
+    const custMatch = matched.find((m) => m.call.normalizedPhone === '01011112222');
+    const famMatch = matched.find((m) => m.call.normalizedPhone === '01066617109');
+
+    expect(custMatch?.matchedSms?.id).toBe('s_taean');
+    expect(custMatch?.matchReason).toBe('same_phone');
+    expect(custMatch?.parsedSms?.address).toContain('태안아파트 102동 301호');
+
+    expect(famMatch?.matchedSms).toBeUndefined();
+    expect(famMatch?.parsedSms).toBeUndefined();
+
+    // 3. Unmatched address SMS (미사대로 550 1층 테스트중) appears cleanly in standalone list
+    const standalone = findStandaloneAddressSms(smsList, matched, []);
+    expect(standalone).toHaveLength(1);
+    expect(standalone[0].sms.id).toBe('s_misa');
+    expect(standalone[0].parsed.address).toContain('미사대로 550 1층');
+  });
+
+  it('matches RCS notification by saved contact name when phone digits are absent', () => {
+    const t1 = new Date('2026-12-02T14:58:00+09:00').getTime();
+    const t2 = new Date('2026-12-02T15:09:00+09:00').getTime();
+
+    const calls: CallLogEntry[] = [
+      {
+        id: 'c_gw',
+        phoneNumber: '010-7272-5908',
+        normalizedPhone: '01072725908',
+        contactName: '유기용 광주방수',
+        callType: 'incoming',
+        timestamp: t1,
+        durationSeconds: 30,
+      },
+    ];
+
+    const smsList: SmsEntry[] = [
+      {
+        id: 's_gw',
+        phoneNumber: '유기용 광주방수',
+        normalizedPhone: '',
+        senderName: '유기용 광주방수',
+        body: '송파구 신천동 1차 장미아파트\n8동 908호',
+        timestamp: t2,
+        source: 'rcs_notif',
       },
     ];
 
     const matched = matchCallsWithSms(calls, smsList, []);
-    expect(matched[0].matchedSms?.id).toBe('s1');
-    expect(matched[0].matchReason).toBe('same_phone');
-    expect(matched[0].parsedSms?.address).toContain('잠실동');
-
-    expect(matched[1].matchedSms?.id).toBe('s2');
-    expect(matched[1].matchReason).toBe('nearby_address_sms');
-    expect(matched[1].parsedSms?.address).toContain('정자동');
+    expect(matched[0].matchedSms?.id).toBe('s_gw');
+    expect(matched[0].matchReason).toBe('same_contact_name');
+    expect(matched[0].parsedSms?.address).toBe('송파구 신천동 1차 장미아파트 8동 908호');
   });
 });
 
