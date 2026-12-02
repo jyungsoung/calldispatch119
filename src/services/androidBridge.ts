@@ -2,13 +2,22 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 import { Clipboard } from '@capacitor/clipboard';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
-import { CallLogEntry, SmsEntry } from '../types/domain';
+import { CallLogEntry, SmsEntry, SmsSource } from '../types/domain';
 import { formatPhone, normalizePhone } from '../utils/phone';
 
 export interface NativePermissionStatus {
   callLog: 'granted' | 'denied' | 'prompt';
   sms: 'granted' | 'denied' | 'prompt';
+  notificationAccess: boolean;
   isNativeAndroid: boolean;
+}
+
+export interface SyncDiagnostics {
+  smsCount: number;
+  mmsCount: number;
+  notificationCount: number;
+  callError?: string;
+  smsError?: string;
 }
 
 interface RawNativeCall {
@@ -25,13 +34,22 @@ interface RawNativeSms {
   phoneNumber: string;
   body: string;
   timestamp: number;
+  source?: SmsSource;
 }
 
 interface CallSmsBridgeNativePlugin {
   checkPermissions(): Promise<{ callLog: string; sms: string }>;
   requestPermissions(): Promise<{ callLog: string; sms: string }>;
+  checkNotificationAccess(): Promise<{ granted: boolean }>;
+  openNotificationAccessSettings(): Promise<void>;
   getRecentCalls(options: { limit: number; daysBack: number }): Promise<{ calls: RawNativeCall[] }>;
-  getRecentSms(options: { limit: number; daysBack: number }): Promise<{ messages: RawNativeSms[] }>;
+  getRecentSms(options: { limit: number; daysBack: number }): Promise<{
+    messages: RawNativeSms[];
+    smsCount?: number;
+    mmsCount?: number;
+    notificationCount?: number;
+    notificationAccessGranted?: boolean;
+  }>;
   shareToKakaoTalk(options: { text: string }): Promise<{ launchedKakao: boolean }>;
   dialPhone(options: { phoneNumber: string }): Promise<void>;
   openMapNavigation(options: {
@@ -58,30 +76,62 @@ function normalizePerm(val?: string): 'granted' | 'denied' | 'prompt' {
 
 export async function checkAndroidPermissions(): Promise<NativePermissionStatus> {
   if (!isNativeAndroid()) {
-    return { callLog: 'granted', sms: 'granted', isNativeAndroid: false };
+    return {
+      callLog: 'granted',
+      sms: 'granted',
+      notificationAccess: true,
+      isNativeAndroid: false,
+    };
   }
   try {
-    const res = await CallSmsBridge.checkPermissions();
+    const [permRes, notifRes] = await Promise.allSettled([
+      CallSmsBridge.checkPermissions(),
+      CallSmsBridge.checkNotificationAccess(),
+    ]);
+    const perm = permRes.status === 'fulfilled' ? permRes.value : { callLog: 'prompt', sms: 'prompt' };
+    const notifGranted = notifRes.status === 'fulfilled' ? Boolean(notifRes.value.granted) : false;
     return {
-      callLog: normalizePerm(res.callLog),
-      sms: normalizePerm(res.sms),
+      callLog: normalizePerm(perm.callLog),
+      sms: normalizePerm(perm.sms),
+      notificationAccess: notifGranted,
       isNativeAndroid: true,
     };
   } catch {
-    return { callLog: 'prompt', sms: 'prompt', isNativeAndroid: true };
+    return {
+      callLog: 'prompt',
+      sms: 'prompt',
+      notificationAccess: false,
+      isNativeAndroid: true,
+    };
   }
 }
 
 export async function requestAndroidPermissions(): Promise<NativePermissionStatus> {
   if (!isNativeAndroid()) {
-    return { callLog: 'granted', sms: 'granted', isNativeAndroid: false };
+    return {
+      callLog: 'granted',
+      sms: 'granted',
+      notificationAccess: true,
+      isNativeAndroid: false,
+    };
   }
-  const res = await CallSmsBridge.requestPermissions();
+  const [perm, notif] = await Promise.allSettled([
+    CallSmsBridge.requestPermissions(),
+    CallSmsBridge.checkNotificationAccess(),
+  ]);
+  const p = perm.status === 'fulfilled' ? perm.value : { callLog: 'prompt', sms: 'prompt' };
+  const n = notif.status === 'fulfilled' ? Boolean(notif.value.granted) : false;
   return {
-    callLog: normalizePerm(res.callLog),
-    sms: normalizePerm(res.sms),
+    callLog: normalizePerm(p.callLog),
+    sms: normalizePerm(p.sms),
+    notificationAccess: n,
     isNativeAndroid: true,
   };
+}
+
+export async function openAndroidNotificationAccess(): Promise<void> {
+  if (!isNativeAndroid()) return;
+  await CallSmsBridge.openNotificationAccessSettings();
 }
 
 /**
@@ -137,6 +187,7 @@ export function getSimulatedCallsAndSms(): { calls: CallLogEntry[]; sms: SmsEntr
       normalizedPhone: '01028419930',
       body: '서울시 강남구 대치동 912-14 은마빌라 201호\n공동현관 비번 *4589#\n욕실 하수구가 막혀서 물이 안 빠져요. 빠른 방문 부탁드립니다.',
       timestamp: now - 11 * min,
+      source: 'mms',
     },
     {
       id: 'sim_sms_2',
@@ -144,13 +195,15 @@ export function getSimulatedCallsAndSms(): { calls: CallLogEntry[]; sms: SmsEntr
       normalizedPhone: '01083124507',
       body: '주소: 서울시 서초구 반포대로 22길 45 1층 상가\n세면대 배수관 누수 확인 요청드립니다. 세입자 연락처 010-7788-1209',
       timestamp: now - 43 * min,
+      source: 'sms',
     },
     {
       id: 'sim_sms_3',
       phoneNumber: '010-5190-3321',
       normalizedPhone: '01051903321',
-      body: '경기도 성남시 분당구 서현동 시범현대아파트 412동 903호\n싱크대 역류 때문에 연락드렸습니다. 확인하시면 전화주세요',
+      body: '분당 정자동 파크뷰 601동 1203호\n싱크대 역류 때문에 연락드렸습니다. 확인하시면 전화주세요',
       timestamp: now - 90 * min,
+      source: 'rcs_notif',
     },
   ];
 
@@ -158,38 +211,85 @@ export function getSimulatedCallsAndSms(): { calls: CallLogEntry[]; sms: SmsEntr
 }
 
 export async function fetchRecentCallsAndSms(
-  limit = 60,
-  daysBack = 7,
-): Promise<{ calls: CallLogEntry[]; sms: SmsEntry[]; isSimulated: boolean }> {
+  limit = 100,
+  daysBack = 14,
+): Promise<{
+  calls: CallLogEntry[];
+  sms: SmsEntry[];
+  isSimulated: boolean;
+  diagnostics: SyncDiagnostics;
+}> {
   if (!isNativeAndroid()) {
     const sim = getSimulatedCallsAndSms();
-    return { ...sim, isSimulated: true };
+    return {
+      ...sim,
+      isSimulated: true,
+      diagnostics: { smsCount: 1, mmsCount: 1, notificationCount: 1 },
+    };
   }
 
-  const [callsRes, smsRes] = await Promise.all([
+  const [callsOutcome, smsOutcome] = await Promise.allSettled([
     CallSmsBridge.getRecentCalls({ limit, daysBack }),
     CallSmsBridge.getRecentSms({ limit, daysBack }),
   ]);
 
-  const calls: CallLogEntry[] = (callsRes.calls ?? []).map((c) => ({
-    id: String(c.id),
-    phoneNumber: formatPhone(c.phoneNumber),
-    normalizedPhone: normalizePhone(c.phoneNumber),
-    contactName: c.contactName || undefined,
-    callType: c.callType,
-    timestamp: Number(c.timestamp),
-    durationSeconds: Number(c.durationSeconds || 0),
-  }));
+  let calls: CallLogEntry[] = [];
+  let callError: string | undefined;
+  if (callsOutcome.status === 'fulfilled') {
+    calls = (callsOutcome.value.calls ?? []).map((c) => ({
+      id: String(c.id),
+      phoneNumber: formatPhone(c.phoneNumber),
+      normalizedPhone: normalizePhone(c.phoneNumber),
+      contactName: c.contactName || undefined,
+      callType: c.callType,
+      timestamp: Number(c.timestamp),
+      durationSeconds: Number(c.durationSeconds || 0),
+    }));
+  } else {
+    callError =
+      callsOutcome.reason instanceof Error
+        ? callsOutcome.reason.message
+        : String(callsOutcome.reason ?? '통화목록 조회 실패');
+  }
 
-  const sms: SmsEntry[] = (smsRes.messages ?? []).map((m) => ({
-    id: String(m.id),
-    phoneNumber: formatPhone(m.phoneNumber),
-    normalizedPhone: normalizePhone(m.phoneNumber),
-    body: m.body || '',
-    timestamp: Number(m.timestamp),
-  }));
+  let sms: SmsEntry[] = [];
+  let smsError: string | undefined;
+  let smsCount = 0;
+  let mmsCount = 0;
+  let notificationCount = 0;
 
-  return { calls, sms, isSimulated: false };
+  if (smsOutcome.status === 'fulfilled') {
+    const val = smsOutcome.value;
+    smsCount = Number(val.smsCount ?? 0);
+    mmsCount = Number(val.mmsCount ?? 0);
+    notificationCount = Number(val.notificationCount ?? 0);
+    sms = (val.messages ?? []).map((m) => ({
+      id: String(m.id),
+      phoneNumber: formatPhone(m.phoneNumber) || m.phoneNumber || '',
+      normalizedPhone: normalizePhone(m.phoneNumber),
+      body: m.body || '',
+      timestamp: Number(m.timestamp),
+      source: m.source ?? 'sms',
+    }));
+  } else {
+    smsError =
+      smsOutcome.reason instanceof Error
+        ? smsOutcome.reason.message
+        : String(smsOutcome.reason ?? '문자함 조회 실패');
+  }
+
+  return {
+    calls,
+    sms,
+    isSimulated: false,
+    diagnostics: {
+      smsCount,
+      mmsCount,
+      notificationCount,
+      callError,
+      smsError,
+    },
+  };
 }
 
 export async function subscribeIncomingSms(
@@ -200,10 +300,11 @@ export async function subscribeIncomingSms(
     const handle = await CallSmsBridge.addListener('smsReceived', (raw) => {
       onSms({
         id: String(raw.id || `live_${Date.now()}`),
-        phoneNumber: formatPhone(raw.phoneNumber),
+        phoneNumber: formatPhone(raw.phoneNumber) || raw.phoneNumber || '',
         normalizedPhone: normalizePhone(raw.phoneNumber),
         body: raw.body || '',
         timestamp: Number(raw.timestamp || Date.now()),
+        source: raw.source ?? 'sms',
       });
     });
     return () => {
@@ -236,7 +337,9 @@ export async function copyTextToClipboard(text: string): Promise<void> {
 /**
  * Copies text to clipboard and opens KakaoTalk directly on Android (or Share sheet on Web).
  */
-export async function shareOrderToKakaoTalk(text: string): Promise<{ mode: 'kakao' | 'share' | 'clipboard' }> {
+export async function shareOrderToKakaoTalk(
+  text: string,
+): Promise<{ mode: 'kakao' | 'share' | 'clipboard' }> {
   await copyTextToClipboard(text);
 
   if (isNativeAndroid()) {

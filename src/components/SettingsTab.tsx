@@ -32,6 +32,7 @@ interface Props {
   onLoadDemoData: () => void;
   onClearAllData: () => void;
   onRequestPermissions: () => void;
+  onOpenNotificationAccess: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -45,6 +46,7 @@ export const SettingsTab: React.FC<Props> = ({
   onLoadDemoData,
   onClearAllData,
   onRequestPermissions,
+  onOpenNotificationAccess,
   onNotify,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -240,7 +242,7 @@ export const SettingsTab: React.FC<Props> = ({
             </span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-600">문자(SMS) 읽기 권한</span>
+            <span className="text-slate-600">문자(SMS/LMS) 읽기 권한</span>
             <span
               className={`font-bold ${
                 permissions.sms === 'granted' ? 'text-emerald-600' : 'text-amber-600'
@@ -249,15 +251,34 @@ export const SettingsTab: React.FC<Props> = ({
               {permissions.sms === 'granted' ? '허용됨' : '미허용'}
             </span>
           </div>
+          <div className="flex justify-between">
+            <span className="text-slate-600">채팅+(RCS)·카톡 알림 수집</span>
+            <span
+              className={`font-bold ${
+                permissions.notificationAccess ? 'text-emerald-600' : 'text-amber-600'
+              }`}
+            >
+              {permissions.notificationAccess ? '허용됨' : '미허용'}
+            </span>
+          </div>
         </div>
         {permissions.isNativeAndroid && (
-          <button
-            type="button"
-            onClick={onRequestPermissions}
-            className="w-full rounded-xl border border-indigo-200 bg-indigo-50 py-2 text-xs font-bold text-indigo-700"
-          >
-            권한 다시 요청하기
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onRequestPermissions}
+              className="rounded-xl border border-indigo-200 bg-indigo-50 py-2 text-xs font-bold text-indigo-700"
+            >
+              통화·문자 권한 요청
+            </button>
+            <button
+              type="button"
+              onClick={onOpenNotificationAccess}
+              className="rounded-xl border border-violet-200 bg-violet-50 py-2 text-xs font-bold text-violet-700"
+            >
+              채팅+ 알림접근 설정
+            </button>
+          </div>
         )}
       </section>
 

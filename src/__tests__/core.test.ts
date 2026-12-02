@@ -60,6 +60,23 @@ describe('Korean SMS address parser & call-SMS matcher', () => {
     expect(parsed.symptom).toContain('세면대 배수관 누수');
   });
 
+  it('detects informal Korean apartment/district addresses without 시/도 and filters bank/auth SMS', () => {
+    expect(parseKoreanAddressSms('분당 정자동 파크뷰 601동 1203호 싱크대 막힘').hasAddressConfidence).toBe(
+      true,
+    );
+    expect(parseKoreanAddressSms('강남구 역삼동 현대빌라 302호').hasAddressConfidence).toBe(true);
+    expect(parseKoreanAddressSms('잠실 리센츠 205-1402 변기 막힘').hasAddressConfidence).toBe(true);
+    expect(parseKoreanAddressSms('역삼동724-12 1층 상가').hasAddressConfidence).toBe(true);
+
+    // Should NOT treat verification/card SMS as an address
+    expect(
+      parseKoreanAddressSms('[Web발신] 인증번호 [482910] 본인확인 입력').hasAddressConfidence,
+    ).toBe(false);
+    expect(
+      parseKoreanAddressSms('신한체크카드 승인금액 15,000원 강남역점').hasAddressConfidence,
+    ).toBe(false);
+  });
+
   it('matches calls with same-phone SMS and nearby address SMS', () => {
     const baseTime = new Date('2026-12-02T10:00:00+09:00').getTime();
 

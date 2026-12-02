@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import {
   BarChart3,
@@ -18,6 +18,7 @@ import {
 } from './types/domain';
 import {
   createDemoData,
+  generateId,
   loadOrders,
   loadSettings,
   loadTechnicians,
@@ -30,10 +31,13 @@ import {
   fetchRecentCallsAndSms,
   isNativeAndroid,
   NativePermissionStatus,
+  openAndroidNotificationAccess,
   requestAndroidPermissions,
   subscribeIncomingSms,
+  SyncDiagnostics,
 } from './services/androidBridge';
 import { matchCallsWithSms, parseKoreanAddressSms } from './utils/addressParser';
+import { formatPhone, normalizePhone } from './utils/phone';
 import { OrdersTab } from './components/OrdersTab';
 import { CallsSmsTab } from './components/CallsSmsTab';
 import { TechniciansTab } from './components/TechniciansTab';
@@ -43,12 +47,60 @@ import { OrderDraftInput, OrderFormModal } from './components/OrderFormModal';
 
 type TabKey = 'orders' | 'calls' | 'technicians' | 'stats' | 'settings';
 
+const AUTO_IMPORT_KEY = 'drain119_auto_import_sms_v1';
+
+function buildOrderFromSms(sms: SmsEntry, matchedCall?: CallLogEntry): OrderRecord | null {
+  const parsed = parseKoreanAddressSms(sms.body);
+  if (!parsed.hasAddressConfidence || !parsed.address) return null;
+
+  const phone = formatPhone(
+    parsed.phoneInBody || matchedCall?.phoneNumber || sms.phoneNumber || '',
+  );
+  const now = Date.now();
+  return {
+    id: generateId('ord'),
+    createdAt: sms.timestamp || now,
+    updatedAt: now,
+    callTimestamp: matchedCall?.timestamp,
+    sourceCallId: matchedCall?.id,
+    sourceSmsId: sms.id,
+    customerPhone: phone,
+    normalizedPhone: normalizePhone(phone),
+    customerName: matchedCall?.contactName ?? '',
+    address: parsed.address,
+    doorCode: parsed.doorCode,
+    symptom: parsed.symptom,
+    rawSmsBody: sms.body,
+    dispatchType: 'direct',
+    status: 'received',
+    workAmount: 0,
+    expenseAmount: 0,
+    commissionMode: 'percent',
+    commissionRate: 0,
+    commissionAmount: 0,
+    paymentMethod: 'transfer',
+    settlementStatus: 'unpaid',
+    memo: sms.source === 'rcs_notif' ? '채팅+ 알림 자동수집' : sms.source === 'mms' ? '장문문자(LMS) 자동수집' : '문자 자동수집',
+  };
+}
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabKey>('orders');
 
   const [orders, setOrders] = useState<OrderRecord[]>(() => loadOrders());
   const [technicians, setTechnicians] = useState<Technician[]>(() => loadTechnicians());
   const [settings, setSettings] = useState<DispatchTemplateSettings>(() => loadSettings());
+
+  const [autoImportEnabled, setAutoImportEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(AUTO_IMPORT_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const autoImportRef = useRef(autoImportEnabled);
+  autoImportRef.current = autoImportEnabled;
 
   const [calls, setCalls] = useState<CallLogEntry[]>([]);
   const [smsList, setSmsList] = useState<SmsEntry[]>([]);
@@ -57,7 +109,13 @@ export const App: React.FC = () => {
   const [permissions, setPermissions] = useState<NativePermissionStatus>({
     callLog: isNativeAndroid() ? 'prompt' : 'granted',
     sms: isNativeAndroid() ? 'prompt' : 'granted',
+    notificationAccess: !isNativeAndroid(),
     isNativeAndroid: isNativeAndroid(),
+  });
+  const [diagnostics, setDiagnostics] = useState<SyncDiagnostics>({
+    smsCount: 0,
+    mmsCount: 0,
+    notificationCount: 0,
   });
 
   const [orderModalDraft, setOrderModalDraft] = useState<OrderDraftInput | null>(null);
@@ -70,7 +128,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 2800);
+    const t = setTimeout(() => setToast(null), 3000);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -87,18 +145,41 @@ export const App: React.FC = () => {
     saveSettings(settings);
   }, [settings]);
 
+  const handleToggleAutoImport = (enabled: boolean) => {
+    setAutoImportEnabled(enabled);
+    try {
+      localStorage.setItem(AUTO_IMPORT_KEY, String(enabled));
+    } catch {
+      // ignore storage quota errors
+    }
+    notify(
+      enabled
+        ? '새 주소 문자 수신 시 자동 접수 등록이 켜졌습니다.'
+        : '새 주소 문자 자동 접수 등록을 껐습니다.',
+    );
+  };
+
   const refreshCallsAndSms = useCallback(async () => {
     setIsLoadingCalls(true);
     try {
       const perm = await checkAndroidPermissions();
       setPermissions(perm);
-      if (perm.isNativeAndroid && (perm.callLog !== 'granted' || perm.sms !== 'granted')) {
+
+      // Even if only one permission (or notification access) is granted, fetch what we can
+      const canFetchAnything =
+        !perm.isNativeAndroid ||
+        perm.callLog === 'granted' ||
+        perm.sms === 'granted' ||
+        perm.notificationAccess;
+      if (!canFetchAnything) {
         return;
       }
-      const res = await fetchRecentCallsAndSms(60, 7);
+
+      const res = await fetchRecentCallsAndSms(100, 14);
       setCalls(res.calls);
       setSmsList(res.sms);
       setIsSimulated(res.isSimulated);
+      setDiagnostics(res.diagnostics);
     } catch {
       notify('통화목록·문자를 불러오는 중 오류가 발생했습니다.');
     } finally {
@@ -110,8 +191,8 @@ export const App: React.FC = () => {
     try {
       const nextPerm = await requestAndroidPermissions();
       setPermissions(nextPerm);
-      if (nextPerm.callLog === 'granted' && nextPerm.sms === 'granted') {
-        notify('권한이 허용되었습니다. 통화·문자를 불러옵니다.');
+      if (nextPerm.callLog === 'granted' || nextPerm.sms === 'granted') {
+        notify('권한 상태를 확인했습니다. 통화·문자를 불러옵니다.');
         await refreshCallsAndSms();
       } else {
         notify('안드로이드 설정에서 통화기록 및 SMS 권한을 허용해주세요.');
@@ -121,7 +202,46 @@ export const App: React.FC = () => {
     }
   }, [notify, refreshCallsAndSms]);
 
-  // Initial load + Android app resume refresh + live incoming SMS listener
+  const handleOpenNotificationAccess = useCallback(async () => {
+    try {
+      await openAndroidNotificationAccess();
+      notify('목록에서 "콜배차119" 알림 접근을 허용한 뒤 앱으로 돌아와주세요.');
+    } catch {
+      notify('알림 접근 설정 화면을 열지 못했습니다.');
+    }
+  }, [notify]);
+
+  const handleBatchAutoImport = useCallback(() => {
+    const existingSmsIds = new Set(orders.map((o) => o.sourceSmsId).filter(Boolean));
+    const callsByPhone = new Map<string, CallLogEntry>();
+    for (const c of calls) {
+      if (c.normalizedPhone && !callsByPhone.has(c.normalizedPhone)) {
+        callsByPhone.set(c.normalizedPhone, c);
+      }
+    }
+
+    const newlyCreated: OrderRecord[] = [];
+    for (const sms of smsList) {
+      if (existingSmsIds.has(sms.id)) continue;
+      const matchedCall = sms.normalizedPhone ? callsByPhone.get(sms.normalizedPhone) : undefined;
+      const order = buildOrderFromSms(sms, matchedCall);
+      if (order) {
+        newlyCreated.push(order);
+        existingSmsIds.add(sms.id);
+      }
+    }
+
+    if (newlyCreated.length === 0) {
+      notify('새로 자동 수집할 주소 문자가 없습니다.');
+      return;
+    }
+
+    setOrders((prev) => [...newlyCreated, ...prev].sort((a, b) => b.createdAt - a.createdAt));
+    notify(`주소 문자 ${newlyCreated.length}건을 접수 목록에 자동 등록했습니다!`);
+    setActiveTab('orders');
+  }, [orders, calls, smsList, notify]);
+
+  // Initial load + Android app resume refresh + live incoming SMS/RCS listener
   useEffect(() => {
     refreshCallsAndSms();
 
@@ -130,7 +250,16 @@ export const App: React.FC = () => {
       setSmsList((prev) => [incoming, ...prev]);
       const parsed = parseKoreanAddressSms(incoming.body);
       if (parsed.hasAddressConfidence) {
-        setLiveSmsBanner(incoming);
+        if (autoImportRef.current) {
+          setOrders((prev) => {
+            if (prev.some((o) => o.sourceSmsId === incoming.id)) return prev;
+            const autoOrder = buildOrderFromSms(incoming);
+            return autoOrder ? [autoOrder, ...prev] : prev;
+          });
+          notify(`새 주소 문자 자동 접수 완료: ${parsed.address.slice(0, 22)}`);
+        } else {
+          setLiveSmsBanner(incoming);
+        }
       }
     }).then((unsub) => {
       cleanupSms = unsub;
@@ -151,7 +280,7 @@ export const App: React.FC = () => {
       cleanupSms?.();
       appStateHandle?.remove().catch(() => undefined);
     };
-  }, [refreshCallsAndSms]);
+  }, [refreshCallsAndSms, notify]);
 
   // Count of recent calls with a matched address SMS that haven't been registered yet
   const pendingMatchedCount = useMemo(() => {
@@ -328,8 +457,13 @@ export const App: React.FC = () => {
             isSimulated={isSimulated}
             isLoading={isLoadingCalls}
             permissions={permissions}
+            diagnostics={diagnostics}
+            autoImportEnabled={autoImportEnabled}
+            onToggleAutoImport={handleToggleAutoImport}
+            onBatchAutoImport={handleBatchAutoImport}
             onRefresh={refreshCallsAndSms}
             onRequestPermissions={handleRequestPermissions}
+            onOpenNotificationAccess={handleOpenNotificationAccess}
             onCreateFromDraft={(draft) => setOrderModalDraft(draft)}
             onOpenExistingOrder={(orderId) => {
               const found = orders.find((o) => o.id === orderId);
@@ -362,6 +496,7 @@ export const App: React.FC = () => {
             onLoadDemoData={handleLoadDemoData}
             onClearAllData={handleClearAllData}
             onRequestPermissions={handleRequestPermissions}
+            onOpenNotificationAccess={handleOpenNotificationAccess}
             onNotify={notify}
           />
         )}

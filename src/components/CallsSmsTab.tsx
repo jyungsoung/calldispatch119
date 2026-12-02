@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  BellRing,
   CheckCircle2,
   ClipboardPaste,
   KeyRound,
@@ -12,11 +13,12 @@ import {
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
-import { CallLogEntry, MatchedCallSms, OrderRecord, SmsEntry } from '../types/domain';
+import { CallLogEntry, MatchedCallSms, OrderRecord, SmsEntry, SmsSource } from '../types/domain';
 import { matchCallsWithSms, parseKoreanAddressSms } from '../utils/addressParser';
 import { formatShortDateTime } from '../utils/kakaoFormatter';
-import { NativePermissionStatus } from '../services/androidBridge';
+import { NativePermissionStatus, SyncDiagnostics } from '../services/androidBridge';
 import { OrderDraftInput } from './OrderFormModal';
 
 interface Props {
@@ -26,8 +28,13 @@ interface Props {
   isSimulated: boolean;
   isLoading: boolean;
   permissions: NativePermissionStatus;
+  diagnostics: SyncDiagnostics;
+  autoImportEnabled: boolean;
+  onToggleAutoImport: (enabled: boolean) => void;
+  onBatchAutoImport: () => void;
   onRefresh: () => void;
   onRequestPermissions: () => void;
+  onOpenNotificationAccess: () => void;
   onCreateFromDraft: (draft: OrderDraftInput) => void;
   onOpenExistingOrder: (orderId: string) => void;
 }
@@ -39,6 +46,13 @@ function formatDuration(sec: number): string {
   return m > 0 ? `${m}분 ${s}초` : `${s}초`;
 }
 
+const SOURCE_BADGE: Record<SmsSource, { label: string; className: string }> = {
+  sms: { label: 'SMS', className: 'bg-slate-100 text-slate-600' },
+  mms: { label: '장문LMS', className: 'bg-blue-50 text-blue-700' },
+  rcs_notif: { label: '채팅+알림', className: 'bg-violet-50 text-violet-700' },
+  kakao_notif: { label: '카톡알림', className: 'bg-amber-100 text-amber-800' },
+};
+
 export const CallsSmsTab: React.FC<Props> = ({
   calls,
   smsList,
@@ -46,12 +60,18 @@ export const CallsSmsTab: React.FC<Props> = ({
   isSimulated,
   isLoading,
   permissions,
+  diagnostics,
+  autoImportEnabled,
+  onToggleAutoImport,
+  onBatchAutoImport,
   onRefresh,
   onRequestPermissions,
+  onOpenNotificationAccess,
   onCreateFromDraft,
   onOpenExistingOrder,
 }) => {
   const [subTab, setSubTab] = useState<'matched' | 'sms'>('matched');
+  const [onlyAddressSms, setOnlyAddressSms] = useState<boolean>(false);
   const [quickPaste, setQuickPaste] = useState('');
 
   const matchedList: MatchedCallSms[] = useMemo(
@@ -59,14 +79,34 @@ export const CallsSmsTab: React.FC<Props> = ({
     [calls, smsList, orders],
   );
 
-  const addressSmsList = useMemo(() => {
+  const existingSmsIds = useMemo(
+    () => new Set(orders.map((o) => o.sourceSmsId).filter(Boolean)),
+    [orders],
+  );
+
+  const parsedSmsEntries = useMemo(() => {
     return [...smsList]
       .sort((a, b) => b.timestamp - a.timestamp)
       .map((sms) => ({
         sms,
         parsed: parseKoreanAddressSms(sms.body),
+        alreadyRegistered: existingSmsIds.has(sms.id),
       }));
-  }, [smsList]);
+  }, [smsList, existingSmsIds]);
+
+  const unimportedAddressSmsCount = useMemo(
+    () =>
+      parsedSmsEntries.filter((x) => x.parsed.hasAddressConfidence && !x.alreadyRegistered).length,
+    [parsedSmsEntries],
+  );
+
+  const displayedSmsEntries = useMemo(
+    () =>
+      onlyAddressSms
+        ? parsedSmsEntries.filter((x) => x.parsed.hasAddressConfidence)
+        : parsedSmsEntries,
+    [parsedSmsEntries, onlyAddressSms],
+  );
 
   const handleQuickPasteCreate = () => {
     if (!quickPaste.trim()) return;
@@ -107,18 +147,21 @@ export const CallsSmsTab: React.FC<Props> = ({
     permissions.isNativeAndroid &&
     (permissions.callLog !== 'granted' || permissions.sms !== 'granted');
 
+  const needsNotificationAccess = permissions.isNativeAndroid && !permissions.notificationAccess;
+
   return (
-    <div className="space-y-4 pb-24">
-      {/* Android Permission / Simulator Banner */}
-      {needsPermission ? (
+    <div className="space-y-3.5 pb-24">
+      {/* 1. Android Permission Warning */}
+      {needsPermission && (
         <div className="rounded-3xl border border-amber-200 bg-amber-50 p-4">
           <div className="flex items-start gap-3">
             <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
             <div className="flex-1">
               <p className="text-sm font-bold text-amber-950">통화기록·문자 권한이 필요합니다</p>
               <p className="mt-1 text-xs leading-relaxed text-amber-900/80">
-                고객 전화번호와 문자로 받은 주소를 자동으로 매칭하려면 안드로이드 통화목록 및
-                문자 읽기 권한을 허용해주세요.
+                통화기록({permissions.callLog === 'granted' ? '허용됨' : '미허용'}) · 문자(
+                {permissions.sms === 'granted' ? '허용됨' : '미허용'}). 안드로이드 13 이상에서는
+                앱 정보 → 우측 상단 ⋮ → &lsquo;제한된 설정 허용&rsquo; 후 허용해 주세요.
               </p>
               <button
                 type="button"
@@ -130,31 +173,94 @@ export const CallsSmsTab: React.FC<Props> = ({
             </div>
           </div>
         </div>
-      ) : (
-        <div className="flex items-center justify-between rounded-2xl bg-white border border-slate-200 px-4 py-3">
-          <div>
+      )}
+
+      {/* 2. Samsung 채팅+ (RCS) & Kakao Notification Auto-Capture Card */}
+      {needsNotificationAccess && (
+        <div className="rounded-3xl border border-violet-200 bg-violet-50 p-4">
+          <div className="flex items-start gap-3">
+            <BellRing className="mt-0.5 h-5 w-5 shrink-0 text-violet-700" />
+            <div className="flex-1">
+              <p className="text-xs font-extrabold text-violet-950">
+                삼성 채팅+(RCS) · 카톡 주소 문자도 자동 수집하기
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-violet-900/80">
+                갤럭시 기본 문자앱의 <strong>채팅+(RCS)</strong> 문자는 일반 문자함에 저장되지
+                않아 알림 접근을 켜면 실시간으로 주소가 자동 수집됩니다.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenNotificationAccess}
+                className="mt-2.5 rounded-xl bg-violet-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs active:bg-violet-800"
+              >
+                알림 접근 설정 열기 (콜배차119 허용)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 3. Sync Status & Diagnostics Strip */}
+      <div className="rounded-2xl bg-white border border-slate-200 px-4 py-3 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
             <p className="text-xs font-bold text-slate-800">
-              {isSimulated ? '웹 미리보기 모드 (샘플 통화·문자)' : '안드로이드 통화·문자 연동됨'}
+              {isSimulated ? '웹 미리보기 모드 (샘플)' : '최근 14일 통화·문자 연동'}
             </p>
             <p className="text-[11px] text-slate-500">
-              {isSimulated
-                ? '안드로이드 APK 설치 시 실제 통화목록·문자가 자동 연동됩니다.'
-                : `최근 통화 ${calls.length}건 · 문자 ${smsList.length}건 불러옴`}
+              통화 {calls.length}건 · 문자 {smsList.length}건
+              {!isSimulated && (
+                <>
+                  {' '}
+                  (SMS {diagnostics.smsCount} / 장문LMS {diagnostics.mmsCount} / 알림{' '}
+                  {diagnostics.notificationCount})
+                </>
+              )}
             </p>
           </div>
           <button
             type="button"
             onClick={onRefresh}
             disabled={isLoading}
-            className="flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white active:scale-95 transition disabled:opacity-50"
+            className="flex shrink-0 items-center gap-1 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white active:scale-95 transition disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
             새로고침
           </button>
         </div>
-      )}
 
-      {/* Quick Paste SMS Box */}
+        {(diagnostics.callError || diagnostics.smsError) && (
+          <p className="rounded-xl bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700">
+            {diagnostics.callError ? `통화 오류: ${diagnostics.callError} ` : ''}
+            {diagnostics.smsError ? `문자 오류: ${diagnostics.smsError}` : ''}
+          </p>
+        )}
+
+        {/* Auto-import toggle & 1-tap batch collect */}
+        <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+          <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+            <input
+              type="checkbox"
+              checked={autoImportEnabled}
+              onChange={(e) => onToggleAutoImport(e.target.checked)}
+              className="h-4 w-4 rounded accent-blue-600"
+            />
+            주소 문자 자동 접수 등록
+          </label>
+          {unimportedAddressSmsCount > 0 && (
+            <button
+              type="button"
+              onClick={onBatchAutoImport}
+              className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white active:bg-emerald-700"
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              주소 문자 {unimportedAddressSmsCount}건 일괄 수집
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 4. Quick Paste SMS Box */}
       <div className="rounded-3xl border border-indigo-100 bg-white p-4 shadow-xs">
         <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-700">
           <ClipboardPaste className="h-4 w-4" />
@@ -178,7 +284,7 @@ export const CallsSmsTab: React.FC<Props> = ({
         </button>
       </div>
 
-      {/* Sub-tabs */}
+      {/* 5. Sub-tabs */}
       <div className="grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-200/70 p-1">
         <button
           type="button"
@@ -187,7 +293,7 @@ export const CallsSmsTab: React.FC<Props> = ({
             subTab === 'matched' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
           }`}
         >
-          통화 + 문자 자동매칭 ({matchedList.length})
+          통화 + 문자 매칭 ({matchedList.length})
         </button>
         <button
           type="button"
@@ -196,11 +302,11 @@ export const CallsSmsTab: React.FC<Props> = ({
             subTab === 'sms' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
           }`}
         >
-          최근 수신 문자 ({addressSmsList.length})
+          수신 문자함 ({parsedSmsEntries.length})
         </button>
       </div>
 
-      {/* Matched Calls List */}
+      {/* 6. Content List */}
       {subTab === 'matched' ? (
         <div className="space-y-3">
           {matchedList.length === 0 ? (
@@ -222,6 +328,7 @@ export const CallsSmsTab: React.FC<Props> = ({
                   : call.callType === 'outgoing'
                     ? 'text-slate-600 bg-slate-100'
                     : 'text-blue-600 bg-blue-50';
+              const srcBadge = matchedSms?.source ? SOURCE_BADGE[matchedSms.source] : undefined;
 
               return (
                 <div
@@ -274,12 +381,21 @@ export const CallsSmsTab: React.FC<Props> = ({
                   {matchedSms ? (
                     <div className="rounded-2xl bg-slate-50 border border-slate-200/70 p-3 space-y-1.5">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
-                          <MessageSquareText className="h-3.5 w-3.5" />
-                          {item.matchReason === 'same_phone'
-                            ? '같은 번호 문자 자동 매칭'
-                            : '통화 직후 주소 문자 추천'}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                            <MessageSquareText className="h-3.5 w-3.5" />
+                            {item.matchReason === 'same_phone'
+                              ? '문자 자동 매칭'
+                              : '통화 직후 주소 문자 추천'}
+                          </span>
+                          {srcBadge && (
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${srcBadge.className}`}
+                            >
+                              {srcBadge.label}
+                            </span>
+                          )}
+                        </div>
                         <span className="text-slate-400">
                           {formatShortDateTime(matchedSms.timestamp)}
                         </span>
@@ -321,52 +437,107 @@ export const CallsSmsTab: React.FC<Props> = ({
         </div>
       ) : (
         <div className="space-y-3">
-          {addressSmsList.length === 0 ? (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOnlyAddressSms(false)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                !onlyAddressSms
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600'
+              }`}
+            >
+              전체 문자 ({parsedSmsEntries.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnlyAddressSms(true)}
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                onlyAddressSms
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600'
+              }`}
+            >
+              주소 감지됨 ({parsedSmsEntries.filter((x) => x.parsed.hasAddressConfidence).length})
+            </button>
+          </div>
+
+          {displayedSmsEntries.length === 0 ? (
             <div className="rounded-3xl border border-dashed border-slate-300 bg-white p-8 text-center text-xs text-slate-500">
-              불러온 최근 문자가 없습니다.
+              {onlyAddressSms
+                ? '주소가 감지된 문자가 아직 없습니다. 전체 문자에서 직접 선택해 접수할 수 있습니다.'
+                : '불러온 최근 문자가 없습니다.'}
             </div>
           ) : (
-            addressSmsList.map(({ sms, parsed }) => (
-              <div
-                key={sms.id}
-                className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-2"
-              >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <span className="text-sm font-bold text-slate-900">{sms.phoneNumber}</span>
-                    {parsed.hasAddressConfidence && (
-                      <span className="ml-1.5 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
-                        주소 감지
+            displayedSmsEntries.map(({ sms, parsed, alreadyRegistered }) => {
+              const srcBadge = sms.source ? SOURCE_BADGE[sms.source] : undefined;
+              return (
+                <div
+                  key={sms.id}
+                  className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-bold text-slate-900">
+                          {sms.phoneNumber || '발신자 미상'}
+                        </span>
+                        {srcBadge && (
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${srcBadge.className}`}
+                          >
+                            {srcBadge.label}
+                          </span>
+                        )}
+                        {parsed.hasAddressConfidence && (
+                          <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                            주소 감지
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        {formatShortDateTime(sms.timestamp)}
+                      </p>
+                    </div>
+                    {alreadyRegistered ? (
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-700">
+                        <CheckCircle2 className="h-3.5 w-3.5" /> 접수됨
                       </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onCreateFromDraft({
+                            prefill: {
+                              customerPhone: parsed.phoneInBody || sms.phoneNumber,
+                              address: parsed.address,
+                              doorCode: parsed.doorCode,
+                              symptom: parsed.symptom,
+                              rawSmsBody: sms.body,
+                              sourceSmsId: sms.id,
+                            },
+                          })
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-bold text-white"
+                      >
+                        접수 <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
                     )}
-                    <p className="text-[11px] text-slate-400">
-                      {formatShortDateTime(sms.timestamp)}
-                    </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onCreateFromDraft({
-                        prefill: {
-                          customerPhone: parsed.phoneInBody || sms.phoneNumber,
-                          address: parsed.address,
-                          doorCode: parsed.doorCode,
-                          symptom: parsed.symptom,
-                          rawSmsBody: sms.body,
-                          sourceSmsId: sms.id,
-                        },
-                      })
-                    }
-                    className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-bold text-white"
-                  >
-                    접수 <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
+
+                  {parsed.address && (
+                    <div className="flex items-start gap-1.5 rounded-xl bg-blue-50/70 px-3 py-2 text-xs font-bold text-blue-950">
+                      <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" />
+                      <span>{parsed.address}</span>
+                    </div>
+                  )}
+
+                  <p className="rounded-2xl bg-slate-50 p-3 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap">
+                    {sms.body}
+                  </p>
                 </div>
-                <p className="rounded-2xl bg-slate-50 p-3 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap">
-                  {sms.body}
-                </p>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}

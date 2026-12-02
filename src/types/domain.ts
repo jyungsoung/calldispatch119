@@ -37,12 +37,15 @@ export interface CallLogEntry {
   durationSeconds: number;
 }
 
+export type SmsSource = 'sms' | 'mms' | 'rcs_notif' | 'kakao_notif';
+
 export interface SmsEntry {
   id: string;
   phoneNumber: string;
   normalizedPhone: string;
   body: string;
   timestamp: number;
+  source?: SmsSource;
 }
 
 export interface ParsedSmsInfo {
