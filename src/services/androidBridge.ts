@@ -15,6 +15,7 @@ export interface NativePermissionStatus {
 export interface SyncDiagnostics {
   smsCount: number;
   mmsCount: number;
+  rcsDbCount: number;
   notificationCount: number;
   callError?: string;
   smsError?: string;
@@ -47,9 +48,11 @@ interface CallSmsBridgeNativePlugin {
     messages: RawNativeSms[];
     smsCount?: number;
     mmsCount?: number;
+    rcsDbCount?: number;
     notificationCount?: number;
     notificationAccessGranted?: boolean;
   }>;
+  consumePendingSharedText(): Promise<{ text: string }>;
   shareToKakaoTalk(options: { text: string }): Promise<{ launchedKakao: boolean }>;
   dialPhone(options: { phoneNumber: string }): Promise<void>;
   openMapNavigation(options: {
@@ -59,6 +62,10 @@ interface CallSmsBridgeNativePlugin {
   addListener(
     eventName: 'smsReceived',
     listenerFunc: (sms: RawNativeSms) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'sharedTextReceived',
+    listenerFunc: (payload: { text: string }) => void,
   ): Promise<PluginListenerHandle>;
 }
 
@@ -224,7 +231,7 @@ export async function fetchRecentCallsAndSms(
     return {
       ...sim,
       isSimulated: true,
-      diagnostics: { smsCount: 1, mmsCount: 1, notificationCount: 1 },
+      diagnostics: { smsCount: 1, mmsCount: 1, rcsDbCount: 0, notificationCount: 1 },
     };
   }
 
@@ -256,12 +263,14 @@ export async function fetchRecentCallsAndSms(
   let smsError: string | undefined;
   let smsCount = 0;
   let mmsCount = 0;
+  let rcsDbCount = 0;
   let notificationCount = 0;
 
   if (smsOutcome.status === 'fulfilled') {
     const val = smsOutcome.value;
     smsCount = Number(val.smsCount ?? 0);
     mmsCount = Number(val.mmsCount ?? 0);
+    rcsDbCount = Number(val.rcsDbCount ?? 0);
     notificationCount = Number(val.notificationCount ?? 0);
     sms = (val.messages ?? []).map((m) => ({
       id: String(m.id),
@@ -285,6 +294,7 @@ export async function fetchRecentCallsAndSms(
     diagnostics: {
       smsCount,
       mmsCount,
+      rcsDbCount,
       notificationCount,
       callError,
       smsError,
@@ -313,6 +323,43 @@ export async function subscribeIncomingSms(
   } catch {
     return null;
   }
+}
+
+export async function subscribeSharedText(
+  onText: (text: string) => void,
+): Promise<(() => void) | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    const pending = await CallSmsBridge.consumePendingSharedText();
+    if (pending.text && pending.text.trim()) {
+      onText(pending.text.trim());
+    }
+    const handle = await CallSmsBridge.addListener('sharedTextReceived', (payload) => {
+      if (payload.text && payload.text.trim()) {
+        onText(payload.text.trim());
+      }
+    });
+    return () => {
+      handle.remove().catch(() => undefined);
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function readClipboardText(): Promise<string> {
+  try {
+    if (isNativeAndroid()) {
+      const res = await Clipboard.read();
+      return (res.value || '').trim();
+    }
+    if (navigator.clipboard?.readText) {
+      return (await navigator.clipboard.readText()).trim();
+    }
+  } catch {
+    // Clipboard permission denied or empty
+  }
+  return '';
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {

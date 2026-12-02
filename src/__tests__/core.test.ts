@@ -68,6 +68,10 @@ describe('Korean SMS address parser & call-SMS matcher', () => {
     expect(parseKoreanAddressSms('잠실 리센츠 205-1402 변기 막힘').hasAddressConfidence).toBe(true);
     expect(parseKoreanAddressSms('역삼동724-12 1층 상가').hasAddressConfidence).toBe(true);
 
+    const rcsScreenshot = parseKoreanAddressSms('송파구 신천동 1차 장미아파트\n8동 908호');
+    expect(rcsScreenshot.hasAddressConfidence).toBe(true);
+    expect(rcsScreenshot.address).toBe('송파구 신천동 1차 장미아파트 8동 908호');
+
     // Should NOT treat verification/card SMS as an address
     expect(
       parseKoreanAddressSms('[Web발신] 인증번호 [482910] 본인확인 입력').hasAddressConfidence,

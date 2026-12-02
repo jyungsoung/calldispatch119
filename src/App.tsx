@@ -32,8 +32,10 @@ import {
   isNativeAndroid,
   NativePermissionStatus,
   openAndroidNotificationAccess,
+  readClipboardText,
   requestAndroidPermissions,
   subscribeIncomingSms,
+  subscribeSharedText,
   SyncDiagnostics,
 } from './services/androidBridge';
 import { matchCallsWithSms, parseKoreanAddressSms } from './utils/addressParser';
@@ -115,12 +117,17 @@ export const App: React.FC = () => {
   const [diagnostics, setDiagnostics] = useState<SyncDiagnostics>({
     smsCount: 0,
     mmsCount: 0,
+    rcsDbCount: 0,
     notificationCount: 0,
   });
 
   const [orderModalDraft, setOrderModalDraft] = useState<OrderDraftInput | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [liveSmsBanner, setLiveSmsBanner] = useState<SmsEntry | null>(null);
+  const [clipboardBanner, setClipboardBanner] = useState<{ raw: string; address: string } | null>(
+    null,
+  );
+  const lastSeenClipboardRef = useRef<string>('');
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -241,9 +248,22 @@ export const App: React.FC = () => {
     setActiveTab('orders');
   }, [orders, calls, smsList, notify]);
 
-  // Initial load + Android app resume refresh + live incoming SMS/RCS listener
+  const checkClipboardForAddress = useCallback(async () => {
+    const clip = await readClipboardText();
+    if (!clip || clip === lastSeenClipboardRef.current) return;
+    // Ignore our own KakaoTalk dispatch template messages
+    if (clip.includes('■ 현장주소:') || clip.includes('[정산 내역 안내')) return;
+    const parsed = parseKoreanAddressSms(clip);
+    if (parsed.hasAddressConfidence && parsed.address) {
+      lastSeenClipboardRef.current = clip;
+      setClipboardBanner({ raw: clip, address: parsed.address });
+    }
+  }, []);
+
+  // Initial load + Android app resume refresh + live incoming SMS/RCS + Android Share intent
   useEffect(() => {
     refreshCallsAndSms();
+    checkClipboardForAddress();
 
     let cleanupSms: (() => void) | null = null;
     subscribeIncomingSms((incoming) => {
@@ -265,11 +285,29 @@ export const App: React.FC = () => {
       cleanupSms = unsub;
     });
 
+    let cleanupShared: (() => void) | null = null;
+    subscribeSharedText((sharedText) => {
+      const parsed = parseKoreanAddressSms(sharedText);
+      setOrderModalDraft({
+        prefill: {
+          customerPhone: parsed.phoneInBody,
+          address: parsed.address || sharedText,
+          doorCode: parsed.doorCode,
+          symptom: parsed.symptom,
+          rawSmsBody: sharedText,
+        },
+      });
+      notify('공유받은 문자를 분석해 접수창을 열었습니다.');
+    }).then((unsub) => {
+      cleanupShared = unsub;
+    });
+
     let appStateHandle: { remove: () => Promise<void> } | null = null;
     if (isNativeAndroid()) {
       CapacitorApp.addListener('appStateChange', ({ isActive }) => {
         if (isActive) {
           refreshCallsAndSms();
+          checkClipboardForAddress();
         }
       }).then((h) => {
         appStateHandle = h;
@@ -278,9 +316,10 @@ export const App: React.FC = () => {
 
     return () => {
       cleanupSms?.();
+      cleanupShared?.();
       appStateHandle?.remove().catch(() => undefined);
     };
-  }, [refreshCallsAndSms, notify]);
+  }, [refreshCallsAndSms, checkClipboardForAddress, notify]);
 
   // Count of recent calls with a matched address SMS that haven't been registered yet
   const pendingMatchedCount = useMemo(() => {
@@ -391,6 +430,46 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Clipboard Address Auto-Detected Banner */}
+      {clipboardBanner && (
+        <div className="mx-4 mt-3 rounded-2xl border border-blue-200 bg-blue-50 p-3 shadow-sm">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-extrabold text-blue-800">복사한 주소가 감지되었습니다!</p>
+              <p className="mt-0.5 truncate text-xs text-blue-950/80">{clipboardBanner.address}</p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const parsed = parseKoreanAddressSms(clipboardBanner.raw);
+                  setOrderModalDraft({
+                    prefill: {
+                      customerPhone: parsed.phoneInBody,
+                      address: parsed.address,
+                      doorCode: parsed.doorCode,
+                      symptom: parsed.symptom,
+                      rawSmsBody: clipboardBanner.raw,
+                    },
+                  });
+                  setClipboardBanner(null);
+                }}
+                className="rounded-xl bg-blue-600 px-2.5 py-1.5 text-xs font-bold text-white"
+              >
+                바로 접수
+              </button>
+              <button
+                type="button"
+                onClick={() => setClipboardBanner(null)}
+                className="rounded-xl bg-white px-2 py-1.5 text-xs font-semibold text-slate-500"
+              >
+                닫기
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Real-time Incoming Address SMS Alert Banner */}
       {liveSmsBanner && (

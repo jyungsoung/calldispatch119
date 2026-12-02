@@ -34,8 +34,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 @CapacitorPlugin(
@@ -58,13 +60,18 @@ public class CallSmsBridgePlugin extends Plugin {
 
     private BroadcastReceiver smsReceiver;
     private BroadcastReceiver notifMessageReceiver;
+    private static volatile String pendingSharedText = null;
 
     private static class CollectedMessage {
         String id;
         String phoneNumber;
         String body;
         long timestamp;
-        String source; // "sms" | "mms" | "rcs_notif" | "kakao_notif"
+        String source; // "sms" | "mms" | "rcs_db" | "rcs_notif" | "kakao_notif"
+    }
+
+    public static void setPendingSharedText(String text) {
+        pendingSharedText = text;
     }
 
     @Override
@@ -72,6 +79,33 @@ public class CallSmsBridgePlugin extends Plugin {
         super.load();
         registerSmsReceiver();
         registerNotifMessageReceiver();
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        handleIncomingShareIntent(intent);
+    }
+
+    private void handleIncomingShareIntent(Intent intent) {
+        if (intent == null) return;
+        if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
+            String shared = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (shared != null && !shared.trim().isEmpty()) {
+                pendingSharedText = shared.trim();
+                JSObject payload = new JSObject();
+                payload.put("text", pendingSharedText);
+                notifyListeners("sharedTextReceived", payload, true);
+            }
+        }
+    }
+
+    @PluginMethod
+    public void consumePendingSharedText(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("text", pendingSharedText != null ? pendingSharedText : "");
+        pendingSharedText = null;
+        call.resolve(ret);
     }
 
     @Override
@@ -211,7 +245,7 @@ public class CallSmsBridgePlugin extends Plugin {
             return;
         }
 
-        int limit = call.getInt("limit", 80);
+        int limit = call.getInt("limit", 100);
         int daysBack = call.getInt("daysBack", 14);
         long cutoff = System.currentTimeMillis() - (daysBack * 24L * 60L * 60L * 1000L);
 
@@ -294,7 +328,8 @@ public class CallSmsBridgePlugin extends Plugin {
      * Reads incoming messages from:
      * 1. Telephony.Sms.Inbox (SMS + Google Messages RCS)
      * 2. Telephony.Mms.Inbox (Korean LMS long text messages & MMS)
-     * 3. Captured notifications (Samsung 채팅+ RCS & KakaoTalk notifications)
+     * 3. Samsung RCS provider (content://im/chat) when accessible on Galaxy devices
+     * 4. Captured notifications (Samsung 채팅+ RCS & KakaoTalk notifications)
      */
     @PluginMethod
     public void getRecentSms(PluginCall call) {
@@ -306,13 +341,14 @@ public class CallSmsBridgePlugin extends Plugin {
             return;
         }
 
-        int limit = call.getInt("limit", 100);
+        int limit = call.getInt("limit", 120);
         int daysBack = call.getInt("daysBack", 14);
         long cutoffMs = System.currentTimeMillis() - (daysBack * 24L * 60L * 60L * 1000L);
 
         List<CollectedMessage> allMessages = new ArrayList<>();
         int smsCount = 0;
         int mmsCount = 0;
+        int rcsDbCount = 0;
         int notifCount = 0;
 
         if (smsGranted) {
@@ -323,13 +359,19 @@ public class CallSmsBridgePlugin extends Plugin {
             List<CollectedMessage> mmsItems = readMmsInbox(limit, cutoffMs);
             mmsCount = mmsItems.size();
             allMessages.addAll(mmsItems);
+
+            List<CollectedMessage> rcsDbItems = readSamsungRcsInbox(limit, cutoffMs);
+            rcsDbCount = rcsDbItems.size();
+            allMessages.addAll(rcsDbItems);
         }
 
         List<CollectedMessage> notifItems = readNotificationMessages(cutoffMs);
         notifCount = notifItems.size();
         allMessages.addAll(notifItems);
 
-        // Sort newest first
+        // Build name -> phone map from recent CallLog to resolve notification sender names
+        Map<String, String> nameToPhone = buildContactNameToPhoneMap();
+
         Collections.sort(allMessages, new Comparator<CollectedMessage>() {
             @Override
             public int compare(CollectedMessage a, CollectedMessage b) {
@@ -337,7 +379,6 @@ public class CallSmsBridgePlugin extends Plugin {
             }
         });
 
-        // Deduplicate messages with identical body within 60 seconds
         JSArray results = new JSArray();
         Set<String> seenKeys = new HashSet<>();
         int emitted = 0;
@@ -352,9 +393,22 @@ public class CallSmsBridgePlugin extends Plugin {
             }
             seenKeys.add(dedupKey);
 
+            String phoneOrSender = m.phoneNumber != null ? m.phoneNumber.trim() : "";
+            String resolvedPhone = phoneOrSender;
+            String senderName = "";
+            // If phoneOrSender is a saved contact name (no digits), resolve phone from CallLog
+            if (!phoneOrSender.isEmpty() && phoneOrSender.replaceAll("\\D", "").length() < 7) {
+                senderName = phoneOrSender;
+                String mapped = nameToPhone.get(phoneOrSender);
+                if (mapped != null && !mapped.isEmpty()) {
+                    resolvedPhone = mapped;
+                }
+            }
+
             JSObject entry = new JSObject();
             entry.put("id", m.id);
-            entry.put("phoneNumber", m.phoneNumber != null ? m.phoneNumber : "");
+            entry.put("phoneNumber", resolvedPhone);
+            entry.put("senderName", senderName);
             entry.put("body", m.body.trim());
             entry.put("timestamp", m.timestamp);
             entry.put("source", m.source);
@@ -366,9 +420,42 @@ public class CallSmsBridgePlugin extends Plugin {
         ret.put("messages", results);
         ret.put("smsCount", smsCount);
         ret.put("mmsCount", mmsCount);
+        ret.put("rcsDbCount", rcsDbCount);
         ret.put("notificationCount", notifCount);
         ret.put("notificationAccessGranted", notifGranted);
         call.resolve(ret);
+    }
+
+    private Map<String, String> buildContactNameToPhoneMap() {
+        Map<String, String> map = new HashMap<>();
+        if (getPermissionState("callLog") != PermissionState.GRANTED) {
+            return map;
+        }
+        try (Cursor cursor = getContext().getContentResolver().query(
+            CallLog.Calls.CONTENT_URI,
+            new String[] { CallLog.Calls.CACHED_NAME, CallLog.Calls.NUMBER },
+            CallLog.Calls.CACHED_NAME + " IS NOT NULL",
+            null,
+            CallLog.Calls.DATE + " DESC"
+        )) {
+            if (cursor != null) {
+                int nameIdx = cursor.getColumnIndex(CallLog.Calls.CACHED_NAME);
+                int numIdx = cursor.getColumnIndex(CallLog.Calls.NUMBER);
+                int count = 0;
+                while (cursor.moveToNext() && count < 300) {
+                    String name = nameIdx >= 0 ? cursor.getString(nameIdx) : null;
+                    String num = numIdx >= 0 ? cursor.getString(numIdx) : null;
+                    if (name != null && !name.trim().isEmpty() && num != null && !num.trim().isEmpty()) {
+                        if (!map.containsKey(name.trim())) {
+                            map.put(name.trim(), num.trim());
+                        }
+                    }
+                    count++;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return map;
     }
 
     private List<CollectedMessage> readSmsInbox(int limit, long cutoffMs) {
@@ -412,15 +499,10 @@ public class CallSmsBridgePlugin extends Plugin {
                 }
             }
         } catch (Exception ignored) {
-            // Continue with MMS / notifications if SMS fails
         }
         return list;
     }
 
-    /**
-     * Reads Korean LMS (long SMS > 70 Korean chars) and MMS messages from content://mms/inbox.
-     * Note: Telephony.Mms.DATE is stored in SECONDS on Android, not milliseconds!
-     */
     private List<CollectedMessage> readMmsInbox(int limit, long cutoffMs) {
         List<CollectedMessage> list = new ArrayList<>();
         long cutoffSec = cutoffMs / 1000L;
@@ -452,7 +534,6 @@ public class CallSmsBridgePlugin extends Plugin {
                     if (mmsId == null) continue;
 
                     long rawDate = dateIdx >= 0 ? cursor.getLong(dateIdx) : 0L;
-                    // Handle seconds vs milliseconds defensively
                     long tsMs = rawDate < 100000000000L ? rawDate * 1000L : rawDate;
 
                     String textBody = readMmsTextBody(mmsId);
@@ -477,9 +558,85 @@ public class CallSmsBridgePlugin extends Plugin {
                 }
             }
         } catch (Exception ignored) {
-            // Continue gracefully if OEM restricts MMS provider
         }
         return list;
+    }
+
+    /**
+     * Attempts to read past Samsung Messages 채팅+ (RCS) messages from content://im/chat.
+     * Safely inspects columns dynamically and catches SecurityException on locked One UI builds.
+     */
+    private List<CollectedMessage> readSamsungRcsInbox(int limit, long cutoffMs) {
+        List<CollectedMessage> list = new ArrayList<>();
+        Uri rcsUri = Uri.parse("content://im/chat");
+        try (Cursor cursor = getContext().getContentResolver().query(
+            rcsUri,
+            null,
+            null,
+            null,
+            "_id DESC"
+        )) {
+            if (cursor == null) return list;
+
+            int idIdx = findColumn(cursor, "_id");
+            int bodyIdx = findColumn(cursor, "body", "text", "message");
+            int addrIdx = findColumn(cursor, "remote_uri", "address", "sender", "participants");
+            int dateIdx = findColumn(cursor, "date", "sent_timestamp", "inserted_timestamp", "timestamp");
+            int dirIdx = findColumn(cursor, "direction", "type");
+
+            if (bodyIdx < 0) return list;
+
+            int count = 0;
+            while (cursor.moveToNext() && count < limit) {
+                // Skip outgoing messages when direction column exists (0 = incoming on Samsung IM)
+                if (dirIdx >= 0) {
+                    int dir = cursor.getInt(dirIdx);
+                    if (dir == 1) continue;
+                }
+
+                String body = cursor.getString(bodyIdx);
+                if (body == null || body.trim().isEmpty()) continue;
+
+                long rawDate = dateIdx >= 0 ? cursor.getLong(dateIdx) : System.currentTimeMillis();
+                long tsMs = rawDate < 100000000000L ? rawDate * 1000L : rawDate;
+                if (tsMs < cutoffMs) continue;
+
+                String rawAddr = addrIdx >= 0 ? cursor.getString(addrIdx) : "";
+                String cleanAddr = cleanRcsUri(rawAddr);
+
+                CollectedMessage msg = new CollectedMessage();
+                msg.id = "rcs_db_" + (idIdx >= 0 ? cursor.getString(idIdx) : count);
+                msg.phoneNumber = cleanAddr;
+                msg.body = body.trim();
+                msg.timestamp = tsMs;
+                msg.source = "rcs_db";
+                list.add(msg);
+                count++;
+            }
+        } catch (Exception ignored) {
+            // Samsung One UI may restrict content://im/chat on some firmware versions
+        }
+        return list;
+    }
+
+    private int findColumn(Cursor cursor, String... names) {
+        for (String name : names) {
+            int idx = cursor.getColumnIndex(name);
+            if (idx >= 0) return idx;
+        }
+        return -1;
+    }
+
+    private String cleanRcsUri(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim();
+        if (cleaned.startsWith("tel:")) cleaned = cleaned.substring(4);
+        if (cleaned.startsWith("sip:")) cleaned = cleaned.substring(4);
+        int atIdx = cleaned.indexOf('@');
+        if (atIdx > 0) cleaned = cleaned.substring(0, atIdx);
+        int semiIdx = cleaned.indexOf(';');
+        if (semiIdx > 0) cleaned = cleaned.substring(0, semiIdx);
+        return cleaned.trim();
     }
 
     private String readMmsTextBody(String mmsId) {
@@ -548,7 +705,6 @@ public class CallSmsBridgePlugin extends Plugin {
 
     private String readMmsSenderAddress(String mmsId) {
         Uri addrUri = Uri.parse("content://mms/" + mmsId + "/addr");
-        // 137 = PduHeaders.FROM
         try (Cursor cursor = getContext().getContentResolver().query(
             addrUri,
             new String[] { "address", "type" },

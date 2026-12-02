@@ -49,6 +49,7 @@ function formatDuration(sec: number): string {
 const SOURCE_BADGE: Record<SmsSource, { label: string; className: string }> = {
   sms: { label: 'SMS', className: 'bg-slate-100 text-slate-600' },
   mms: { label: '장문LMS', className: 'bg-blue-50 text-blue-700' },
+  rcs_db: { label: '채팅+DB', className: 'bg-indigo-50 text-indigo-700' },
   rcs_notif: { label: '채팅+알림', className: 'bg-violet-50 text-violet-700' },
   kakao_notif: { label: '카톡알림', className: 'bg-amber-100 text-amber-800' },
 };
@@ -212,8 +213,8 @@ export const CallsSmsTab: React.FC<Props> = ({
               {!isSimulated && (
                 <>
                   {' '}
-                  (SMS {diagnostics.smsCount} / 장문LMS {diagnostics.mmsCount} / 알림{' '}
-                  {diagnostics.notificationCount})
+                  (SMS {diagnostics.smsCount} / LMS {diagnostics.mmsCount} / 채팅+DB{' '}
+                  {diagnostics.rcsDbCount} / 알림 {diagnostics.notificationCount})
                 </>
               )}
             </p>
