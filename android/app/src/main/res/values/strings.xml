@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">콜배차119</string>
+    <string name="title_activity_main">콜배차119</string>
+    <string name="package_name">com.drain119.calldispatch</string>
+    <string name="custom_url_scheme">com.drain119.calldispatch</string>
+</resources>
